@@ -198,8 +198,8 @@ class Bridge:
             except json.JSONDecodeError as exc:
                 raise MesenError("Mesen returned malformed JSON from the Lua bridge.") from exc
         if line.startswith("STATUS\t"):
-            _, frame, console = line.split("\t", 2)
-            self.last_frame = int(frame)
+            _, status_frame, console = line.split("\t", 2)
+            self.last_frame = int(status_frame)
             self.console = console
             return line
         if line.startswith("PNG\t"):
@@ -226,8 +226,8 @@ class Bridge:
                 parts = line.split("\t")
                 if len(parts) not in (9, 10, 11, 12):
                     raise ValueError("unexpected raw header fields")
-                _, width, height, frame, length = parts[:5]
-                width, height, frame, length = map(int, (width, height, frame, length))
+                _, raw_width, raw_height, raw_frame, raw_length = parts[:5]
+                width, height, frame, length = map(int, (raw_width, raw_height, raw_frame, raw_length))
                 start_frame, frames_advanced, pc, sample_length = map(int, parts[5:9])
                 capture_source = parts[9] if len(parts) >= 10 else "code_break"
                 bundle_length = int(parts[10]) if len(parts) >= 11 else 0
@@ -541,7 +541,7 @@ class MesenPlugin:
                     session.bridge.call("STATUS")
                 except MesenError:
                     if not session.alive():
-                        raise MesenError("Mesen exited; call session_start to launch another session.")
+                        raise MesenError("Mesen exited; call session_start to launch another session.") from None
                     raise
             return {
                 "state": "paused" if session.paused else "running",
@@ -737,7 +737,7 @@ class MesenPlugin:
         ram = spc[0x100:0x10100]
         directory_base = dsp[0x5D] << 8
         voices = []
-        unique_samples = {}
+        unique_samples: dict[tuple[int, bytes], dict[str, Any]] = {}
         for voice in range(8):
             srcn = dsp[0x04 + voice * 0x10]
             entry = directory_base + srcn * 4
@@ -1315,25 +1315,40 @@ def serve(plugin: MesenPlugin) -> None:
     plugin.shutdown()
 
 
-def main() -> None:
-    binary_value = os.environ.get("MESEN_BIN", "").strip()
-    if not binary_value:
-        print("Set MESEN_BIN to the absolute path of the Mesen 2.2.1 executable.", file=sys.stderr)
-        raise SystemExit(2)
-    binary = Path(binary_value).expanduser().resolve()
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        print(f"MESEN_BIN is not an executable file: {binary}", file=sys.stderr)
-        raise SystemExit(2)
+def configured_rom_roots() -> list[Path]:
+    configured = os.environ.get("MESEN_ROM_ROOTS", "").strip()
+    entries = configured.split(os.pathsep) if configured else [str(Path.cwd() / "roms")]
     roots = []
-    for entry in os.environ.get("MESEN_ROM_ROOTS", "").split(os.pathsep):
+    for entry in entries:
         if entry.strip():
             root = Path(entry).expanduser().resolve()
             if root.is_dir():
                 roots.append(root)
     if not roots:
-        print("Set MESEN_ROM_ROOTS to one or more existing ROM directories.", file=sys.stderr)
+        if configured:
+            print("Set MESEN_ROM_ROOTS to one or more existing ROM directories.", file=sys.stderr)
+        else:
+            print(f"Default ROM directory does not exist: {Path.cwd() / 'roms'}. "
+                  "Create it or set MESEN_ROM_ROOTS.", file=sys.stderr)
         raise SystemExit(2)
-    plugin = MesenPlugin(binary, roots)
+    return roots
+
+
+def configured_mesen_binary() -> Path:
+    binary_value = os.environ.get("MESEN_BIN", "").strip()
+    if binary_value:
+        binary = Path(binary_value).expanduser().resolve()
+    else:
+        local = {"darwin": "Mesen.app/Contents/MacOS/Mesen", "win32": "Mesen.exe"}.get(sys.platform, "Mesen")
+        binary = HERE.parent / "mesen" / local
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        print(f"Mesen executable not found: {binary}. Run make setup or set MESEN_BIN.", file=sys.stderr)
+        raise SystemExit(2)
+    return binary
+
+
+def main() -> None:
+    plugin = MesenPlugin(configured_mesen_binary(), configured_rom_roots())
 
     def shutdown_signal(_signum, _frame):
         plugin.shutdown()
