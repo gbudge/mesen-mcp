@@ -1,0 +1,120 @@
+{
+  "repository": {
+    "root": ".",
+    "type": "service",
+    "vcs": "git",
+    "hosting": null
+  },
+  "applications": [
+    {
+      "id": "mesen-mcp",
+      "path": "src",
+      "languages": ["Python", "Lua"],
+      "frameworks": ["stdio MCP"],
+      "package_manager": "uv (locked developer tools)",
+      "docker": false,
+      "version_source": "pyproject.toml (development metadata only)"
+    }
+  ],
+  "capabilities": [
+    {
+      "application": "mesen-mcp",
+      "target": "clean",
+      "status": "supported",
+      "command": "python3 scripts/clean.py",
+      "evidence": ["Disposable fixture tests cover known artifacts, symlink refusal, and preservation of unrelated files"],
+      "prerequisites": ["Python 3.11+"],
+      "side_effects": ["removes only known Python bytecode and .coverage"],
+      "limitations": ["Refuses symlinked cleanup paths instead of following them"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "setup",
+      "status": "supported",
+      "command": "uv sync --locked --group dev && python3 scripts/install_mesen.py",
+      "evidence": ["make -j4 all succeeded with an existing Mesen executable", "Installer download and archive validation are covered by mocked tests"],
+      "prerequisites": ["Python 3.11+", "uv", "GitHub HTTPS access on first emulator install", "Supported Linux/macOS architecture or Windows"],
+      "side_effects": [".venv/", "mesen/ on first install only"],
+      "limitations": ["Fresh emulator installs select the latest upstream release, not an emulator version pinned by uv.lock", "macOS and Windows emulator lifecycle has not been verified"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "unit-test",
+      "status": "supported",
+      "command": "make unit-test (uv-locked unittest discovery in src/ and tests/)",
+      "evidence": ["src/test_server.py", "src/test_install_mesen.py", "tests/test_makefile.py", "tests/test_make_help.py", "tests/test_clean.py", "112 tests passed"],
+      "prerequisites": ["Python 3.11+", "uv"],
+      "side_effects": [],
+      "limitations": ["Mock-backed; no emulator integration"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "build",
+      "status": "supported",
+      "command": "make build (Python syntax compilation of server, installer, help and tests)",
+      "evidence": ["make -j4 all completed the build stage", "No distributable build backend configured"],
+      "prerequisites": ["Python 3.11+"],
+      "side_effects": ["__pycache__/ in source directories"],
+      "limitations": ["Syntax compilation only; no distributable artifact"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "coverage",
+      "status": "supported",
+      "command": "make coverage (locked coverage.py over both test suites, fail_under=91)",
+      "evidence": ["make coverage passed: 93.86% production Python line coverage, including 92.86% of src/server.py"],
+      "prerequisites": ["uv", "locked development dependencies"],
+      "side_effects": [".coverage"],
+      "limitations": ["Reruns both unit suites after make unit-test", "Lua bridge and actual emulator integration are outside Python coverage"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "sca",
+      "status": "supported",
+      "command": "make sca (uv export --locked --only-group dev; pip-audit --no-deps)",
+      "evidence": ["make -j4 all reported no known vulnerabilities in locked developer dependencies"],
+      "prerequisites": ["uv", "network access to PyPI advisory data"],
+      "side_effects": ["temporary exported requirements file"],
+      "limitations": ["Does not audit the downloaded MesenCE executable or Lua source"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "ui-test",
+      "status": "not_applicable",
+      "command": null,
+      "evidence": ["README.md describes a headless stdio server"],
+      "prerequisites": [],
+      "side_effects": [],
+      "limitations": []
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "release",
+      "status": "blocked",
+      "command": null,
+      "evidence": ["No Git remote, distributable build, publication destination, release workflow, or confirmed release policy"],
+      "prerequisites": ["Publication policy", "Artifact destination", "Git remote", "Authentication"],
+      "side_effects": [],
+      "limitations": ["pyproject.toml 0.1.0 is development metadata, not an authorised publication version"]
+    },
+    {
+      "application": "mesen-mcp",
+      "target": "audit",
+      "status": "blocked",
+      "command": null,
+      "evidence": ["No verified sandboxed Cloudflare security-audit-skill agent invocation"],
+      "prerequisites": ["Trusted skill installation", "Sandboxed agent runtime"],
+      "side_effects": [],
+      "limitations": ["No audit executed"]
+    }
+  ],
+  "decisions": [
+    "Do not add Docker targets: Compose belongs to a parent deployment.",
+    "Use unittest discovery rather than bare unittest, which discovers no tests from repository root.",
+    "Use uv.lock for reproducible developer-tool versions and run the quality and security checks through uv.",
+    "Test Makefile composites in disposable fixtures and test application code with an isolated Mesen state directory.",
+    "Retain mesen/ during clean/reset and honor MESEN_BIN before installing a local emulator."
+  ],
+  "assumptions": ["Python standard library imports do not constitute runtime third-party dependencies", "Development dependencies are scanned; the emulator archive is checksum-checked against upstream release metadata, but has no independently verified provenance or pinned version"],
+  "blockers": ["No release infrastructure", "No managed stdio process supervisor", "No verified audit sandbox"]
+}

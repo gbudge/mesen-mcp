@@ -6,10 +6,13 @@ import socket
 import hashlib
 import json
 import struct
-from unittest.mock import patch
+import io
+import threading
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
-from server import Bridge, MesenError, MesenPlugin
+import server
+from server import Bridge, MesenError, MesenPlugin, configured_mesen_binary, configured_rom_roots
 
 
 class FakeProcess:
@@ -168,6 +171,9 @@ class PluginTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name).resolve()
+        self.state_environment = patch.dict("os.environ", {"MESEN_STATE_DIR": str(self.root / "state")})
+        self.state_environment.start()
+        self.addCleanup(self.state_environment.stop)
         self.rom = self.root / "game.sfc"
         self.rom.write_bytes(b"test fixture, not a playable ROM")
         FakeBridge.instances.clear()
@@ -184,6 +190,55 @@ class PluginTests(unittest.TestCase):
         self.plugin.shutdown()
         self.temp.cleanup()
 
+    def test_default_rom_root_is_invocation_directory(self):
+        roms = self.root / "roms"
+        roms.mkdir()
+        with patch.dict("os.environ", {}, clear=True), patch("server.Path.cwd", return_value=self.root):
+            self.assertEqual(configured_rom_roots(), [roms])
+
+    def test_missing_default_rom_root_fails_closed(self):
+        with patch.dict("os.environ", {}, clear=True), patch("server.Path.cwd", return_value=self.root), \
+                patch("server.sys.stderr"), self.assertRaisesRegex(SystemExit, "2"):
+            configured_rom_roots()
+
+    def test_explicit_rom_roots_override_default(self):
+        with patch.dict("os.environ", {"MESEN_ROM_ROOTS": str(self.root)}), \
+                patch("server.Path.cwd", return_value=self.root.parent):
+            self.assertEqual(configured_rom_roots(), [self.root])
+
+    def test_missing_explicit_rom_root_does_not_fall_back(self):
+        roms = self.root / "roms"
+        roms.mkdir()
+        with patch.dict("os.environ", {"MESEN_ROM_ROOTS": str(self.root / "missing")}), \
+                patch("server.Path.cwd", return_value=self.root), patch("server.sys.stderr"), \
+                self.assertRaisesRegex(SystemExit, "2"):
+            configured_rom_roots()
+
+    def test_default_mesen_binary_is_relative_to_plugin_not_client(self):
+        with patch.dict("os.environ", {}, clear=True), patch("server.Path.is_file", return_value=True), \
+                patch("server.os.access", return_value=True):
+            self.assertEqual(configured_mesen_binary(), Path(__file__).resolve().parent.parent / "mesen" / "Mesen")
+
+    def test_mesen_binary_override_takes_precedence(self):
+        executable = self.root / "Mesen"
+        executable.write_bytes(b"fixture")
+        executable.chmod(0o755)
+        with patch.dict("os.environ", {"MESEN_BIN": str(executable)}):
+            self.assertEqual(configured_mesen_binary(), executable)
+
+    def test_mesen_binary_platform_paths(self):
+        for system, relative in (
+                ("linux", "Mesen"), ("darwin", "Mesen.app/Contents/MacOS/Mesen"), ("win32", "Mesen.exe")):
+            with self.subTest(system=system), patch.dict("os.environ", {}, clear=True), \
+                    patch("server.sys.platform", system), patch("server.Path.is_file", return_value=True), \
+                    patch("server.os.access", return_value=True):
+                self.assertEqual(configured_mesen_binary(), Path(__file__).resolve().parent.parent / "mesen" / relative)
+
+    def test_missing_default_mesen_binary_fails_with_setup_hint(self):
+        with patch.dict("os.environ", {}, clear=True), patch("server.Path.is_file", return_value=False), \
+                patch("server.sys.stderr"), self.assertRaisesRegex(SystemExit, "2"):
+            configured_mesen_binary()
+
     def test_rom_must_be_allowlisted_and_have_snes_extension(self):
         with self.assertRaisesRegex(MesenError, "absolute"):
             self.plugin.start({"rom_path": "game.sfc"})
@@ -191,13 +246,11 @@ class PluginTests(unittest.TestCase):
         not_rom.write_text("fixture")
         with self.assertRaisesRegex(MesenError, "Only existing"):
             self.plugin.start({"rom_path": str(not_rom)})
-        outside = self.root.parent / "outside.sfc"
-        outside.write_bytes(b"fixture")
-        try:
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir) / "outside.sfc"
+            outside.write_bytes(b"fixture")
             with self.assertRaisesRegex(MesenError, "outside MESEN_ROM_ROOTS"):
                 self.plugin.start({"rom_path": str(outside)})
-        finally:
-            outside.unlink()
 
     def test_same_rom_reuses_single_managed_session(self):
         first = self.plugin.start({"rom_path": str(self.rom)})
@@ -414,9 +467,8 @@ class PluginTests(unittest.TestCase):
     def test_end_frame_capture_fails_closed_if_missing(self):
         self.plugin.start({"rom_path": str(self.rom)})
         FakeBridge.instances[0].fail_frame_advance = True
-        with patch("server._signal_owned"):
-            with self.assertRaisesRegex(MesenError, "unresponsive"):
-                self.plugin.frame_advance({"frames": 1, "capture_raw": True})
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "unresponsive"):
+            self.plugin.frame_advance({"frames": 1, "capture_raw": True})
         self.assertIsNone(self.plugin.session)
 
     def test_wrong_capture_boundary_is_rejected(self):
@@ -431,9 +483,8 @@ class PluginTests(unittest.TestCase):
             return result
 
         bridge.call = wrong_boundary
-        with patch("server._signal_owned"):
-            with self.assertRaisesRegex(MesenError, "wrong capture boundary"):
-                self.plugin.frame_advance({"frames": 3, "capture_raw": True})
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "wrong capture boundary"):
+            self.plugin.frame_advance({"frames": 3, "capture_raw": True})
         self.assertIsNone(self.plugin.session)
 
     def test_wrong_frame_index_is_rejected(self):
@@ -448,9 +499,8 @@ class PluginTests(unittest.TestCase):
             return result
 
         bridge.call = wrong_frame
-        with patch("server._signal_owned"):
-            with self.assertRaisesRegex(MesenError, "requested frame index"):
-                self.plugin.frame_advance({"frames": 3, "capture_raw": True})
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "requested frame index"):
+            self.plugin.frame_advance({"frames": 3, "capture_raw": True})
         self.assertIsNone(self.plugin.session)
 
     def test_frame_advance_keeps_legacy_code_break_capture_mode(self):
@@ -582,6 +632,435 @@ class PluginTests(unittest.TestCase):
             archive.writestr("two.smc", b"two")
         with self.assertRaisesRegex(MesenError, "exactly one"):
             self.plugin._game_file(archive_path, self.root)
+
+    def test_session_pause_resume_and_stop_only_its_owned_process(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with patch("server._signal_owned") as owned:
+            self.assertEqual(self.plugin.pause()["state"], "paused")
+            self.assertEqual(self.plugin.pause()["state"], "paused")
+            self.assertEqual(self.plugin.resume()["state"], "running")
+            self.assertEqual(self.plugin.shutdown()["stopped"], True)
+        self.assertEqual([call.args[1] for call in owned.call_args_list],
+                         [server.signal.SIGSTOP, server.signal.SIGCONT])
+        self.assertEqual(self.plugin.shutdown(), {"stopped": False, "pid": None})
+        self.assertTrue(FakeBridge.instances[0].closed)
+
+    def test_paused_frame_ack_is_sent_on_resume_or_stop(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        session = self.plugin.session
+        session.paused = True
+        session.frame_break_waiting = True
+        with patch("server._signal_owned"):
+            self.plugin.resume()
+        self.assertIn(("SEND", "FRAME_ACK"), session.bridge.calls)
+        session.paused = True
+        session.frame_break_waiting = True
+        with patch("server._signal_owned"):
+            self.plugin.shutdown()
+        self.assertEqual(session.bridge.calls.count(("SEND", "FRAME_ACK")), 2)
+
+    def test_failed_startup_closes_owned_resources(self):
+        with patch.object(FakeBridge, "accept_ready", side_effect=MesenError("startup lost")), \
+                self.assertRaisesRegex(MesenError, "startup lost"):
+            self.plugin.start({"rom_path": str(self.rom)})
+        self.assertIsNone(self.plugin.session)
+        self.assertTrue(FakeBridge.instances[-1].closed)
+        self.assertIsNotNone(self.launches[-1][2].returncode)
+        with patch.object(FakeBridge, "call", return_value="STATUS\t0\tNes"), \
+                self.assertRaisesRegex(MesenError, "SNES session"):
+            self.plugin.start({"rom_path": str(self.rom)})
+        self.assertIsNone(self.plugin.session)
+
+    def test_failed_process_launch_closes_bridge_and_zip_extraction(self):
+        archive = self.root / "game.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("game.sfc", b"fixture")
+        self.plugin.popen = MagicMock(side_effect=OSError("exec failed"))
+        with self.assertRaisesRegex(MesenError, "Could not start Mesen"):
+            self.plugin.start({"rom_path": str(archive)})
+        self.assertTrue(FakeBridge.instances[-1].closed)
+        self.assertEqual(list((self.root / "state").glob("mesen-rom-*")), [])
+
+    def test_profile_repairs_invalid_sections_and_existing_session_cleanup(self):
+        state = self.root / "state"
+        settings = state / "xdg-config/MesenCE/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"Debug": 3, "Video": None,
+                                         "Snes": {"Port1": False}}))
+        with patch.dict("os.environ", {"MESEN_STATE_DIR": str(state)}):
+            self.plugin.start({"rom_path": str(self.rom)})
+            self.launches[-1][2].returncode = 0
+            self.plugin.start({"rom_path": str(self.rom)})
+        result = json.loads(settings.read_text())
+        self.assertTrue(result["Debug"]["ScriptWindow"]["AllowIoOsAccess"])
+        self.assertEqual(result["Snes"]["Port1"]["Type"], "SnesController")
+        self.assertEqual(result["Video"]["VideoFilter"], "None")
+        self.assertEqual(len(self.launches), 2)
+
+    def test_invalid_bridge_results_are_rejected(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[-1]
+        original = bridge.call
+        cases = (
+            ("CPU_STATE", lambda: self.plugin.cpu_state(), "invalid CPU state"),
+            ("MEMORY_READ", lambda: self.plugin.memory_read(
+                {"memory_type": "snesWorkRam", "address": 0}), "invalid memory response"),
+            ("MEMORY_DUMP", lambda: self.plugin.memory_dump(
+                {"memory_type": "snesWorkRam", "length": 3}), "invalid memory dump"),
+            ("GRAPHICS_DUMP", lambda: self.plugin.graphics_extract({}), "invalid graphics asset"),
+            ("SOUND_DUMP", lambda: self.plugin.sound_extract({}), "invalid SPC sound"),
+            ("WATCH_ADD", lambda: self.plugin.watch_add(
+                {"memory_type": "snesWorkRam", "address": 0}), "invalid watch response"),
+            ("WATCH_LIST", lambda: self.plugin.watch_list(), "invalid watch list"),
+            ("WATCH_CLEAR", lambda: self.plugin.watch_clear({}), "invalid watch clear"),
+            ("SAVESTATE_CREATE", lambda: self.plugin.savestate_create({}), "invalid save-state response"),
+        )
+        for command, invoke, expected in cases:
+            with self.subTest(command=command):
+                bridge.call = lambda cmd, payload="", target=command: (
+                    "invalid" if cmd == target else original(cmd, payload)
+                )
+                with self.assertRaisesRegex(MesenError, expected):
+                    invoke()
+        bridge.call = original
+        with patch("server._signal_owned"):
+            self.plugin.savestate_create({})
+        bridge.call = lambda cmd, payload="": "invalid"
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "invalid save-state restore"):
+            self.plugin.savestate_restore({"savestate_id": "s1"})
+
+    def test_frame_and_input_invalid_results_discard_or_reject(self):
+        for result, expected in (
+            ("invalid", "invalid frame-advance"),
+            ({"frames_advanced": 2}, "requested number"),
+            ({"frames_advanced": 1, "capture_source": "end_frame",
+              "start_frame": 0, "frame": 1}, "atomic end-frame"),
+        ):
+            with self.subTest(result=result):
+                self.plugin.start({"rom_path": str(self.rom)})
+                bridge = self.plugin.session.bridge
+                original = bridge.call
+                bridge.call = lambda cmd, payload="", value=result, fallback=original: (
+                    value if cmd.startswith("FRAME_ADVANCE") else fallback(cmd, payload)
+                )
+                args = {"frames": 1}
+                if isinstance(result, dict) and "capture_source" in result:
+                    args.update({"capture_raw": True, "capture_bundle": True})
+                with self.assertRaisesRegex(MesenError, expected):
+                    self.plugin.frame_advance(args)
+                self.assertIsNone(self.plugin.session)
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = self.plugin.session.bridge
+        bridge.call = lambda _cmd, _payload="": {"released": False}
+        with self.assertRaisesRegex(MesenError, "invalid controller-input"):
+            self.plugin.input({"buttons": ["B"]})
+
+    def test_trace_incomplete_result_discards_session(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = self.plugin.session.bridge
+        bridge.call = lambda _cmd, _payload="": {
+            "frames_advanced": 2, "start_frame": 4, "frame": 6,
+            "samples": [{"frame": 5}, {"frame": 7}],
+        }
+        with self.assertRaisesRegex(MesenError, "incomplete or misindexed"):
+            self.plugin.trace_frames({"frames": 2, "x_address": 0,
+                                      "y_address": 1, "sprite_slot": 0})
+        self.assertIsNone(self.plugin.session)
+
+    def test_memory_dump_checks_decoded_length(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        self.plugin.session.bridge.call = lambda _cmd, _payload="": {
+            "data": base64.b64encode(b"short").decode()
+        }
+        with self.assertRaisesRegex(MesenError, "length did not match"):
+            self.plugin.memory_dump({"memory_type": "snesWorkRam", "length": 6})
+
+    def test_zip_rejects_empty_oversized_and_invalid_archives(self):
+        archive = self.root / "bad.zip"
+        for data, error in ((b"", "between 1 byte"), (b"x" * (server.MAX_ZIP_MEMBER_BYTES + 1),
+                                                     "between 1 byte")):
+            with self.subTest(size=len(data)):
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+                    output.writestr("game.sfc", data)
+                with self.assertRaisesRegex(MesenError, error):
+                    self.plugin._game_file(archive, self.root)
+        archive.write_bytes(b"not a ZIP")
+        with self.assertRaisesRegex(MesenError, "Could not safely read"):
+            self.plugin._game_file(archive, self.root)
+
+    def test_stop_escalates_only_the_owned_unresponsive_process(self):
+        from server import Session
+        process = MagicMock()
+        process.pid = 808
+        process.poll.return_value = None
+        process.wait.side_effect = [server.subprocess.TimeoutExpired("mesen", 2),
+                                    server.subprocess.TimeoutExpired("mesen", 3), 0]
+        bridge = MagicMock()
+        session = Session(self.rom, process, bridge)
+        session.stop()
+        bridge.call.assert_called_once_with("QUIT")
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_count, 3)
+        bridge.close.assert_called_once()
+
+    def test_status_reports_exit_after_failed_bridge_call(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        session = self.plugin.session
+        original = session.bridge.call
+
+        def status_fails(command, payload=""):
+            if command == "STATUS":
+                session.proc.returncode = 1
+                raise MesenError("gone")
+            return original(command, payload)
+
+        session.bridge.call = status_fails
+        with self.assertRaisesRegex(MesenError, "Mesen exited"):
+            self.plugin.status()
+
+
+class BridgeProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.reader, self.writer = socket.socketpair()
+        self.bridge = Bridge.__new__(Bridge)
+        self.bridge.peer = self.reader
+        self.bridge.listener = MagicMock()
+        self.bridge.read_buffer = bytearray()
+        self.bridge.last_frame = None
+        self.bridge.console = None
+        self.bridge.call_lock = threading.Lock()
+
+    def tearDown(self):
+        self.bridge.close()
+        self.writer.close()
+
+    def test_bridge_uses_ephemeral_loopback_listener(self):
+        bridge = Bridge()
+        try:
+            self.assertGreater(bridge.port, 0)
+            self.assertEqual(bridge.listener.getsockname()[0], "127.0.0.1")
+            self.assertIsNone(bridge.peer)
+            with self.assertRaisesRegex(MesenError, "No Mesen session"):
+                bridge._connection()
+        finally:
+            bridge.close()
+
+    def test_startup_ready_and_failure_modes(self):
+        for response in (b"READY\n", b"NOT_READY\n"):
+            with self.subTest(response=response):
+                bridge = Bridge()
+                process = FakeProcess(1)
+                try:
+                    with socket.create_connection(("127.0.0.1", bridge.port)) as client:
+                        client.sendall(response)
+                        if response == b"READY\n":
+                            bridge.accept_ready(process)
+                            self.assertIsNotNone(bridge.peer)
+                        else:
+                            with self.assertRaisesRegex(MesenError, "invalid startup"):
+                                bridge.accept_ready(process)
+                finally:
+                    bridge.close()
+        bridge = Bridge()
+        try:
+            process = FakeProcess(2)
+            process.returncode = 23
+            with self.assertRaisesRegex(MesenError, "exit 23"):
+                bridge.accept_ready(process)
+            process.returncode = None
+            with patch("server.time.monotonic", side_effect=[0, 16]), \
+                    self.assertRaisesRegex(MesenError, "Timed out waiting"):
+                bridge.accept_ready(process)
+        finally:
+            bridge.close()
+
+    def test_readline_and_exact_length_preserve_buffered_bytes(self):
+        self.writer.sendall(b"OK\nPNG\t8\n12345678JSON\t{\"frame\":9}\n")
+        self.assertEqual(self.bridge._read_response_unlocked(), "OK")
+        self.assertEqual(self.bridge._read_response_unlocked(), base64.b64encode(b"12345678").decode())
+        self.assertEqual(self.bridge._read_response_unlocked(), {"frame": 9})
+        self.assertEqual(self.bridge.last_frame, 9)
+        self.bridge.read_buffer = bytearray(b"abcd")
+        self.assertEqual(self.bridge._read_exact(2), b"ab")
+        self.assertEqual(self.bridge.read_buffer, b"cd")
+
+    def test_wire_commands_and_status(self):
+        self.writer.sendall(b"STATUS\t41\tSnes\nOK\nJSON\t{\"frame\":42}\n")
+        self.assertEqual(self.bridge.call("STATUS"), "STATUS\t41\tSnes")
+        self.assertEqual(self.bridge.console, "Snes")
+        self.assertEqual(self.bridge.last_frame, 41)
+        self.bridge.send_command("RELEASE")
+        self.assertEqual(self.bridge.call_after_frame_ack("FRAME_ADVANCE", "1"), "OK")
+        self.assertEqual(self.bridge.call("CPU_STATE"), {"frame": 42})
+        self.assertEqual(self.writer.recv(1024),
+                         b"STATUS\nRELEASE\nFRAME_ACK\nFRAME_ADVANCE\t1\nCPU_STATE\n")
+
+    def test_error_and_invalid_wire_responses(self):
+        for raw, expected in (
+            (b"ERR\tbad command\n", "bad command"),
+            (b"JSON\t{\n", "malformed JSON"),
+            (b"PNG\tnope\n", "invalid PNG length"),
+            (b"PNG\t7\n", "size limit"),
+            (f"PNG\t{server.MAX_FRAME_BYTES + 1}\n".encode(), "size limit"),
+            (b"BIN\tnope\n", "invalid binary length"),
+            (b"BIN\t-1\n", "size limit"),
+            (f"BIN\t{server.MAX_DUMP_BYTES + 1}\n".encode(), "size limit"),
+            (b"RAW\tgarbage\n", "raw framebuffer header"),
+            (b"RAW\t1\t1\t1\t4\t-1\t0\t0\t0\tinvalid\n", "raw framebuffer header"),
+            (b"WHAT\n", "unknown response"),
+        ):
+            with self.subTest(raw=raw):
+                self.writer.sendall(raw)
+                with self.assertRaisesRegex(MesenError, expected):
+                    self.bridge._read_response_unlocked()
+
+    def test_binary_and_raw_response_validation(self):
+        self.writer.sendall(b"BIN\t3\nabcBIN\t0\n")
+        self.assertEqual(self.bridge._read_response_unlocked(),
+                         {"data": base64.b64encode(b"abc").decode(), "length": 3})
+        self.assertEqual(self.bridge._read_response_unlocked(), {"data": "", "length": 0})
+        for header, expected in (
+            (b"RAW\t0\t1\t1\t0\t-1\t0\t0\t0\n", "dimensions"),
+            (b"RAW\t1\t1\t1\t4\t0\t0\t0\t0\n", "dimensions"),
+            (b"RAW\t1\t1\t1\t4\t-1\t0\t0\t4096\n", "dimensions"),
+            (b"RAW\t1\t1\t1\t4\t-1\t0\t0\t0\tend_frame\t1\n", "dimensions"),
+            (b"RAW\t1\t1\t1\t4\t-1\t0\t0\t0\tcode_break\t0\t1\n", "dimensions"),
+        ):
+            with self.subTest(header=header):
+                self.writer.sendall(header)
+                with self.assertRaisesRegex(MesenError, expected):
+                    self.bridge._read_response_unlocked()
+        for ppu in (b"invalid", b"[]"):
+            header = f"RAW\t1\t1\t2\t4\t-1\t0\t0\t0\tend_frame\t0\t{len(ppu)}\n".encode()
+            self.writer.sendall(header + b"1234" + ppu)
+            with self.assertRaisesRegex(MesenError, "invalid PPU scalar"):
+                self.bridge._read_response_unlocked()
+        self.writer.sendall(b"RAW\t1\t1\t2\t4\t-1\t0\t0\t0\n1234")
+        self.assertEqual(self.bridge._read_response_unlocked()["data"], base64.b64encode(b"1234").decode())
+
+    def test_truncated_or_oversized_stream_fails_closed(self):
+        self.bridge.read_buffer = bytearray(b"abcd\n")
+        with self.assertRaisesRegex(MesenError, "size limit"):
+            self.bridge._readline(3)
+        self.bridge.read_buffer = bytearray(b"abcd")
+        with self.assertRaisesRegex(MesenError, "size limit"):
+            self.bridge._readline(3)
+        self.bridge.read_buffer.clear()
+        self.writer.close()
+        with self.assertRaisesRegex(MesenError, "disconnected"):
+            self.bridge._readline()
+        with self.assertRaisesRegex(MesenError, "disconnected"):
+            self.bridge._read_exact(1)
+
+    def test_close_ignores_socket_close_errors(self):
+        self.bridge.peer = MagicMock()
+        self.bridge.peer.close.side_effect = OSError("already closed")
+        self.bridge.listener.close.side_effect = OSError("already closed")
+        self.bridge.close()
+        self.reader.close()
+
+
+class McpProtocolTests(unittest.TestCase):
+    def test_main_registers_shutdown_handlers_and_ignores_keyboard_interrupt(self):
+        plugin = MagicMock()
+        with patch("server.configured_mesen_binary", return_value=Path("/mock/mesen")), \
+                patch("server.configured_rom_roots", return_value=[Path("/mock/roms")]), \
+                patch("server.MesenPlugin", return_value=plugin), \
+                patch("server.signal.signal") as register, \
+                patch("server.serve", side_effect=KeyboardInterrupt):
+            server.main()
+        self.assertEqual([call.args[0] for call in register.call_args_list],
+                         [server.signal.SIGTERM, server.signal.SIGINT])
+        with self.assertRaises(SystemExit) as stopped:
+            register.call_args_list[0].args[1](server.signal.SIGTERM, None)
+        self.assertEqual(stopped.exception.code, 0)
+        plugin.shutdown.assert_called_once()
+
+    def test_content_preserves_image_and_structured_data(self):
+        image = server._content({"mimeType": "image/png", "image": "AQ=="})
+        self.assertEqual(image["content"][0]["type"], "image")
+        self.assertEqual(image["structuredContent"], {"mimeType": "image/png"})
+        tiles = server._content({"png_mime_type": "image/png", "png": "Ag==", "tile_count": 3})
+        self.assertEqual(tiles["content"][0]["data"], "Ag==")
+        self.assertNotIn("png", tiles["structuredContent"])
+        plain = server._content({"frame": 4})
+        self.assertEqual(plain["structuredContent"], {"frame": 4})
+
+    def test_every_declared_tool_dispatches_to_its_handler(self):
+        plugin = MagicMock()
+        for tool in server.TOOLS:
+            name = tool["name"]
+            with self.subTest(tool=name):
+                server._dispatch(plugin, name, {})
+        self.assertEqual(plugin.start.call_count, 1)
+        self.assertEqual(plugin.shutdown.call_count, 1)
+        self.assertEqual(plugin.frame_advance.call_count, 1)
+        with self.assertRaisesRegex(MesenError, "Unknown tool"):
+            server._dispatch(plugin, "not_a_tool", {})
+
+    def test_serve_handles_requests_errors_notifications_and_shutdown(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "session_status"}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+             "params": {"name": "frame_advance", "arguments": {"frames": 0}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "unknown"},
+            {"jsonrpc": "2.0", "method": "unknown"},
+        ]
+        plugin = MagicMock()
+        plugin.status.return_value = {"frame": 2}
+        plugin.frame_advance.side_effect = MesenError("bad frames")
+        output = io.StringIO()
+        with patch("server.sys.stdin", io.StringIO("".join(json.dumps(item) + "\n" for item in requests))), \
+                patch("server.sys.stdout", output):
+            server.serve(plugin)
+        messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([item["id"] for item in messages], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(messages[0]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(messages[1]["result"], {})
+        self.assertEqual(messages[2]["result"]["tools"], server.TOOLS)
+        self.assertEqual(messages[3]["result"]["structuredContent"], {"frame": 2})
+        self.assertTrue(messages[4]["result"]["isError"])
+        self.assertIn("bad frames", messages[4]["result"]["content"][0]["text"])
+        self.assertEqual(messages[5]["result"]["error"]["code"], -32601)
+        plugin.shutdown.assert_called_once()
+
+    def test_serve_recovers_from_bad_json_and_unexpected_handler_failure(self):
+        requests = (
+            "not json\n"
+            + json.dumps({"id": 7, "method": "tools/call", "params": {"name": "session_status"}}) + "\n"
+            + json.dumps({"id": 8, "method": "ping"}) + "\n"
+        )
+        plugin = MagicMock()
+        plugin.status.side_effect = RuntimeError("unexpected internal failure")
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("server.sys.stdin", io.StringIO(requests)), \
+                patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
+            server.serve(plugin)
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([reply["id"] for reply in replies], [7, 8])
+        self.assertEqual(replies[0]["result"]["error"]["code"], -32603)
+        self.assertEqual(replies[1]["result"], {})
+        self.assertIn("request failed", errors.getvalue())
+        plugin.shutdown.assert_called_once()
+
+    def test_signal_checks_only_owned_alive_process(self):
+        process = FakeProcess(87)
+        with patch("server.os.kill") as kill:
+            server._signal_owned(process, server.signal.SIGSTOP)
+            kill.assert_called_once_with(87, server.signal.SIGSTOP)
+        process.returncode = -1
+        with self.assertRaisesRegex(MesenError, "exited"):
+            server._signal_owned(process, server.signal.SIGSTOP)
+        process.returncode = None
+        with patch("server.os.kill", side_effect=OSError("denied")), \
+                self.assertRaisesRegex(MesenError, "Could not signal"):
+            server._signal_owned(process, server.signal.SIGCONT)
 
 
 if __name__ == "__main__":
