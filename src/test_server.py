@@ -44,6 +44,13 @@ class FakeBridge:
         self.calls = []
         self.closed = False
         self.fail_frame_advance = False
+        self.breakpoint_hits = []
+        self.breakpoints = {}
+        self.traces = {}
+        self.next_trace_id = 1
+        self.input_state = {}
+        self.cdl_sizes = {}
+        self.cdl_data = {}
         self.instances.append(self)
 
     def accept_ready(self, proc):
@@ -59,7 +66,8 @@ class FakeBridge:
     def call(self, command, payload=""):
         self.calls.append((command, payload))
         if command == "INPUT":
-            frames, _buttons = payload.split("\t")
+            fields = payload.split("\t")
+            frames, _buttons = fields[:2]
             start_frame = self.last_frame
             self.last_frame += int(frames)
             return {
@@ -69,7 +77,11 @@ class FakeBridge:
                 "released": True,
             }
         if command == "STATUS":
-            return "STATUS\t17\tSnes"
+            return f"STATUS\t17\t{self.console}"
+        if command == "RELEASE_HOLD":
+            return {"released": True, "frame": self.last_frame}
+        if command == "HOLD_STATUS":
+            return {"hold_active": False, "frame": self.last_frame}
         if command == "SCREENSHOT":
             return "aW1hZ2U="
         if command == "RAW_SCREEN":
@@ -120,7 +132,10 @@ class FakeBridge:
         if command == "FRAME_ADVANCE":
             if self.fail_frame_advance:
                 raise MesenError("bridge timed out")
-            frames = int(payload)
+            fields = payload.split("\t")
+            frames = int(fields[0])
+            if len(fields) > 1 and fields[1] == "1":
+                self.last_frame = 0
             start_frame = self.last_frame
             self.last_frame += frames
             return {
@@ -143,7 +158,9 @@ class FakeBridge:
                        "FRAME_ADVANCE_END_FRAME_BUNDLE"):
             if self.fail_frame_advance:
                 raise MesenError("no matching end-frame capture for completed step")
-            frames = int(payload)
+            fields = payload.split("\t")
+            frames = int(fields[0])
+            self.last_frame = 0 if len(fields) > 1 and fields[1] == "1" else self.last_frame
             self.last_frame += frames
             result = {
                 "frames_advanced": frames, "start_frame": self.last_frame - frames,
@@ -161,6 +178,76 @@ class FakeBridge:
             return {"savestate_id": payload, "created": True}
         if command == "SAVESTATE_RESTORE":
             return {"savestate_id": payload, "restored": True}
+        if command == "BREAKPOINT_ADD":
+            breakpoint_id, memory_type, address, length, access, cpu_type = payload.split("\t")
+            entry = {
+                "breakpoint_id": breakpoint_id, "memory_type": memory_type,
+                "address": int(address), "length": int(length),
+                "access": access, "cpu_type": cpu_type, "active": True,
+            }
+            self.breakpoints[breakpoint_id] = entry
+            return entry
+        if command == "BREAKPOINT_LIST":
+            return {"breakpoints": list(self.breakpoints.values()), "events": self.breakpoint_hits}
+        if command == "BREAKPOINT_CLEAR":
+            if payload == "*":
+                removed = len(self.breakpoints)
+                self.breakpoints.clear()
+            else:
+                removed = 1 if self.breakpoints.pop(payload, None) else 0
+            return {"removed": removed, "active_breakpoints": len(self.breakpoints)}
+        if command == "TRACE_START":
+            trace_id = f"t{self.next_trace_id}"
+            self.next_trace_id += 1
+            trace = {
+                "trace_id": trace_id, "cpu_type": payload or "snes",
+                "start_frame": self.last_frame, "active": True,
+            }
+            self.traces[trace_id] = trace
+            return trace
+        if command == "TRACE_STOP":
+            return {**self.traces.pop(payload, {"trace_id": payload}),
+                    "active": False, "stopped": True}
+        if command == "TRACE_LIST":
+            return {"traces": list(self.traces.values())}
+        if command == "CDL_START":
+            return {"active": True}
+        if command == "CDL_STOP":
+            return {"active": False}
+        if command == "CDL_SIZE":
+            return {"memory_type": payload, "size": self.cdl_sizes.get(payload, 8)}
+        if command == "CDL_DUMP":
+            memory_type, offset, length = payload.split("\t")
+            total = self.cdl_sizes.get(memory_type, 8)
+            blob = self.cdl_data.get(memory_type, bytes(total))
+            selected = blob[int(offset):int(offset) + int(length)]
+            return {"data": base64.b64encode(selected).decode("ascii"), "length": len(selected)}
+        if command == "MEMORY_WRITE":
+            memory_type, address, values = payload.split("\t")
+            data = [int(item) for item in values.split(",")]
+            return {"memory_type": memory_type, "address": int(address),
+                    "length": len(data), "written": True}
+        if command == "CPU_STATE_SET":
+            cpu_type, assignments = payload.split("\t", 1)
+            return {"cpu_type": cpu_type or "snes", "updated": True,
+                    "assignments": assignments}
+        if command == "CONSOLE_STATE":
+            return {"consoleType": "Snes", "region": "Ntsc", "ppu.scanline": 225}
+        if command == "ROM_INFO":
+            return {"name": "game.sfc", "size": 4096, "crc32": 123456}
+        if command == "INPUT_SET":
+            port, subport, buttons = payload.split("\t", 2)
+            key = (int(port), int(subport))
+            self.input_state[key] = {
+                name: True for name in buttons.split(",") if name
+            }
+            return {"port": int(port), "subport": int(subport),
+                    "buttons": buttons, "active": bool(buttons)}
+        if command == "INPUT_GET":
+            port, subport = map(int, payload.split("\t"))
+            return {"port": port, "subport": subport,
+                    "desired": self.input_state.get((port, subport), {}),
+                    "polled": self.input_state.get((port, subport), {})}
         return "OK"
 
     def close(self):
@@ -260,6 +347,29 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(first["state"], "running")
         self.assertEqual(first["console"], "Snes")
 
+    def test_opt_in_start_hold_reports_held_and_sets_bridge_gate(self):
+        status = self.plugin.start({"rom_path": str(self.rom), "hold": True})
+        self.assertEqual(status["state"], "held")
+        self.assertTrue(status["held"])
+        self.assertEqual(self.launches[0][1]["env"]["MESEN_MCP_HOLD_START"], "1")
+
+    def test_resume_releases_pre_first_frame_hold(self):
+        self.plugin.start({"rom_path": str(self.rom), "hold": True})
+        status = self.plugin.resume()
+        self.assertEqual(status["state"], "running")
+        self.assertFalse(status["held"])
+        self.assertIn(("RELEASE_HOLD", ""), FakeBridge.instances[0].calls)
+
+    def test_execution_request_releases_hold_without_extra_resume(self):
+        self.plugin.start({"rom_path": str(self.rom), "hold": True})
+        with patch("server._signal_owned"):
+            result = self.plugin.frame_advance({"frames": 2})
+        self.assertEqual(result["frames_advanced"], 2)
+        status = self.plugin.status()
+        self.assertFalse(status["held"])
+        self.assertEqual(status["state"], "paused")
+        self.assertIn(("FRAME_ADVANCE", "2"), FakeBridge.instances[0].calls)
+
     def test_private_profile_pins_unfiltered_video(self):
         state_dir = self.root / "state"
         with patch.dict("os.environ", {"MESEN_STATE_DIR": str(state_dir)}):
@@ -298,7 +408,7 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["released"])
         self.assertEqual(result["frame"], 33)
         self.assertEqual(FakeBridge.instances[0].calls[-1], ("INPUT", "16\ta,start"))
-        with self.assertRaisesRegex(MesenError, "Supported buttons"):
+        with self.assertRaisesRegex(MesenError, "Supported Snes buttons"):
             self.plugin.input({"buttons": ["Turbo"], "duration_frames": 3})
         with self.assertRaisesRegex(MesenError, "duration_frames"):
             self.plugin.input({"buttons": ["B"], "duration_frames": 301})
@@ -370,6 +480,22 @@ class PluginTests(unittest.TestCase):
         result = self.plugin.raw_screen()
         self.assertEqual((result["width"], result["height"], result["format"]), (1, 1, "ARGB8888"))
 
+    def test_frame_export_writes_state_scoped_p6_with_hash(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        result = self.plugin.frame_export({"output_name": "clip"})
+        expected = b"P6\n1 1\n255\n\x00\x00\x00"
+        target = Path(result["path"])
+        self.assertEqual(target, self.root / "state" / "exports" / "clip.p6")
+        self.assertEqual(target.read_bytes(), expected)
+        self.assertEqual(result["sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(result["argb_sha256"], "mock")
+        self.assertEqual(result["frame"], 17)
+        self.assertEqual(result["relative_path"], "exports/clip.p6")
+
+    def test_frame_export_rejects_path_like_output_names(self):
+        with self.assertRaisesRegex(MesenError, "safe filename"):
+            self.plugin.frame_export({"output_name": "../escape"})
+
     def test_runtime_info_returns_region_and_dimensions(self):
         self.plugin.start({"rom_path": str(self.rom)})
         result = self.plugin.runtime_info()
@@ -422,6 +548,46 @@ class PluginTests(unittest.TestCase):
                 bridge._read_response_unlocked()
             writer.sendall(b"RAW\t1\t1\t123\t5\t3\t120\t32768\t4096\n")
             with self.assertRaisesRegex(MesenError, "dimensions"):
+                bridge._read_response_unlocked()
+        finally:
+            reader.close()
+            writer.close()
+
+    def test_raw_transport_preserves_breakpoint_hits_and_dropped_count(self):
+        reader, writer = socket.socketpair()
+        bridge = Bridge.__new__(Bridge)
+        bridge.peer = reader
+        bridge.read_buffer = bytearray()
+        bridge.last_frame = None
+        try:
+            sample = bytes(4096)
+            payload = json.dumps({
+                "breakpoint_hits": [{"breakpoint_id": "b1", "frame": 7}],
+                "breakpoint_hits_dropped": 3,
+            }).encode()
+            writer.sendall(
+                (f"RAW\t1\t1\t128\t4\t7\t121\t32768\t4096\tend_frame\t0\t0\t{len(payload)}\n").encode()
+                + b"\xff\x11\x22\x33" + sample + payload
+            )
+            result = bridge._read_response_unlocked()
+            self.assertEqual(result["breakpoint_hit"]["breakpoint_id"], "b1")
+            self.assertEqual(result["breakpoint_hits_dropped"], 3)
+
+            legacy = b'[{"breakpoint_id":"b2"}]'
+            writer.sendall(
+                (f"RAW\t1\t1\t129\t4\t7\t121\t32768\t4096\tcode_break\t0\t0\t{len(legacy)}\n").encode()
+                + b"\xff\x11\x22\x33" + sample + legacy
+            )
+            older = bridge._read_response_unlocked()
+            self.assertEqual(older["breakpoint_hit"]["breakpoint_id"], "b2")
+            self.assertNotIn("breakpoint_hits_dropped", older)
+
+            bad = b'{"breakpoint_hits":5}'
+            writer.sendall(
+                (f"RAW\t1\t1\t130\t4\t7\t121\t32768\t4096\tcode_break\t0\t0\t{len(bad)}\n").encode()
+                + b"\xff\x11\x22\x33" + sample + bad
+            )
+            with self.assertRaisesRegex(MesenError, "invalid breakpoint hits"):
                 bridge._read_response_unlocked()
         finally:
             reader.close()
@@ -582,6 +748,19 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result["format"], "SPC v0.30")
         self.assertEqual(len(base64.b64decode(result["spc_base64"])), 0x10200)
 
+    def test_sound_extract_skips_out_of_range_sample_directories(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        spc = bytearray(0x10200)
+        spc[:33] = b"SNES-SPC700 Sound File Data v0.30"
+        spc[0x1015D] = 0xFF  # DSP sample-directory base
+        for voice in range(8):
+            spc[0x10104 + voice * 0x10] = 0xFF  # each voice SRCN
+        snapshot = {"data": base64.b64encode(spc).decode("ascii")}
+        with patch.object(self.plugin, "_call_while_running", return_value=snapshot):
+            result = self.plugin.sound_extract({})
+        self.assertEqual(result["active_voice_samples"], [])
+        self.assertEqual(result["brr_samples"], [])
+
     def test_watchpoints_are_validated_and_can_be_cleared(self):
         self.plugin.start({"rom_path": str(self.rom)})
         first = self.plugin.watch_add(
@@ -632,6 +811,49 @@ class PluginTests(unittest.TestCase):
             archive.writestr("two.smc", b"two")
         with self.assertRaisesRegex(MesenError, "exactly one"):
             self.plugin._game_file(archive_path, self.root)
+
+    def test_zip_members_select_console_settings_and_firmware(self):
+        firmware = self.root / "syscard3.pce"
+        firmware.write_bytes(b"firmware fixture")
+        for suffix, console in ((".nes", "Nes"), (".pce", "PcEngine"), (".gba", "Gba")):
+            with self.subTest(suffix=suffix):
+                archive_path = self.root / f"game{suffix}.zip"
+                with zipfile.ZipFile(archive_path, "w") as archive:
+                    archive.writestr(f"game{suffix}", b"fixture")
+
+                def bridge_factory(value=console):
+                    bridge = FakeBridge()
+                    bridge.console = value
+                    return bridge
+
+                plugin = MesenPlugin(
+                    Path("/fake/Mesen"), [self.root],
+                    bridge_factory=bridge_factory,
+                    popen=lambda command, **kwargs: FakeProcess(950),
+                )
+                session_id = f"zip-{console}"
+                try:
+                    with patch.dict("os.environ", {
+                        "MESEN_STATE_DIR": str(self.root / "state"),
+                        "MESEN_PCECD_FIRMWARE": str(firmware),
+                    }):
+                        result = plugin.start({
+                            "rom_path": str(archive_path), "session": session_id,
+                        })
+                    self.assertEqual(result["console"], console)
+                    state_root = self.root / "state/sessions" / session_id
+                    settings = json.loads(
+                        (state_root / "xdg-config/MesenCE/settings.json").read_text()
+                    )
+                    self.assertIn(console, settings)
+                    firmware_target = (
+                        state_root / "xdg-config/MesenCE/Firmware/syscard3.pce"
+                    )
+                    self.assertEqual(firmware_target.exists(), console == "PcEngine")
+                    if console == "PcEngine":
+                        self.assertEqual(firmware_target.read_bytes(), b"firmware fixture")
+                finally:
+                    plugin.shutdown()
 
     def test_session_pause_resume_and_stop_only_its_owned_process(self):
         self.plugin.start({"rom_path": str(self.rom)})
@@ -820,6 +1042,283 @@ class PluginTests(unittest.TestCase):
             self.plugin.status()
 
 
+    def test_named_sessions_are_isolated_and_default_remains_implicit(self):
+        default = self.plugin.start({"rom_path": str(self.rom)})
+        other = self.root / "other.sfc"
+        other.write_bytes(b"other fixture")
+        named = self.plugin.start({"rom_path": str(other), "session": "alpha"})
+        self.assertEqual(default["session"], "ses1")
+        self.assertEqual(named["session"], "alpha")
+        self.assertEqual(self.plugin.status()["pid"], default["pid"])
+        self.assertEqual(self.plugin.status({"session": "alpha"})["pid"], named["pid"])
+        listed = self.plugin.status({"session": "*"})["sessions"]
+        self.assertEqual({item["session"] for item in listed}, {"ses1", "alpha"})
+        self.assertTrue((self.root / "state/sessions/alpha/xdg-config/MesenCE/settings.json").is_file())
+        with self.assertRaisesRegex(MesenError, "Unknown session id"):
+            self.plugin.status({"session": "missing"})
+        stopped = self.plugin.shutdown({"session": "alpha"})
+        self.assertEqual(stopped["session"], "alpha")
+        self.assertEqual(self.plugin.status()["pid"], default["pid"])
+        self.assertEqual(len(self.launches), 2)
+
+    def test_nes_profile_memory_buttons_and_console_gating(self):
+        nes_rom = self.root / "game.nes"
+        nes_rom.write_bytes(b"nes fixture")
+        original = FakeBridge.call
+
+        def nes_call(bridge, command, payload=""):
+            if command == "STATUS":
+                return "STATUS\t17\tNes"
+            return original(bridge, command, payload)
+
+        with patch.object(FakeBridge, "call", nes_call):
+            started = self.plugin.start({"rom_path": str(nes_rom), "session": "nes"})
+        self.assertEqual(started["console"], "Nes")
+        settings = json.loads((self.root / "state/sessions/nes/xdg-config/MesenCE/settings.json").read_text())
+        self.assertEqual(settings["Nes"]["RamPowerOnState"], 1)
+        self.assertTrue(settings["Nes"]["EnableRandomPowerOnState"] is False)
+        self.assertEqual(len(self.plugin.memory_read(
+            {"memory_type": "nesInternalRam", "address": 0, "session": "nes"}
+        )["bytes"]), 16)
+        with self.assertRaisesRegex(MesenError, "memory_type must be one of"):
+            self.plugin.memory_read({"memory_type": "snesWorkRam", "address": 0, "session": "nes"})
+        with patch("server._signal_owned"):
+            self.assertEqual(self.plugin.input(
+                {"buttons": ["A"], "duration_frames": 2, "session": "nes"}
+            )["duration_frames"], 2)
+        with self.assertRaisesRegex(MesenError, "Supported Nes buttons"):
+            self.plugin.input({"buttons": ["X"], "duration_frames": 2, "session": "nes"})
+        gated = (
+            ("savestate_create", {}),
+            ("trace_frames", {"frames": 1, "x_address": 0, "y_address": 1, "sprite_slot": 0}),
+            ("graphics_extract", {}),
+            ("sound_extract", {}),
+        )
+        for name, extra in gated:
+            with self.subTest(tool=name), self.assertRaisesRegex(MesenError, "supported only on Snes"):
+                getattr(self.plugin, name)({**extra, "session": "nes"})
+
+    def test_cue_tracks_and_pce_firmware_stay_inside_allowlists(self):
+        cue = self.root / "game.cue"
+        cue.write_text('FILE "../outside.bin" BINARY\n  TRACK 01 MODE1/2352\n')
+        with self.assertRaisesRegex(MesenError, "outside its directory"):
+            self.plugin.start({"rom_path": str(cue)})
+        track = self.root / "track.bin"
+        track.write_bytes(b"track fixture")
+        cue.write_text('FILE "track.bin" BINARY\n  TRACK 01 MODE1/2352\n')
+        firmware = self.root / "syscard3.pce"
+        firmware.write_bytes(b"firmware fixture")
+        original = FakeBridge.call
+
+        def pce_call(bridge, command, payload=""):
+            if command == "STATUS":
+                return "STATUS\t17\tPcEngine"
+            return original(bridge, command, payload)
+
+        with patch.dict("os.environ", {"MESEN_PCECD_FIRMWARE": str(firmware)}), \
+                patch.object(FakeBridge, "call", pce_call):
+            started = self.plugin.start({"rom_path": str(cue), "session": "pce"})
+        self.assertEqual(started["console"], "PcEngine")
+        copied = self.root / "state/sessions/pce/xdg-config/MesenCE/Firmware/syscard3.pce"
+        self.assertEqual(copied.read_bytes(), b"firmware fixture")
+        settings = json.loads((self.root / "state/sessions/pce/xdg-config/MesenCE/settings.json").read_text())
+        self.assertEqual(settings["PcEngine"]["Port1"]["Type"], "PceController")
+        with self.assertRaisesRegex(MesenError, "Supported PcEngine buttons"):
+            self.plugin.input({"buttons": ["X"], "duration_frames": 2, "session": "pce"})
+
+    def test_state_writes_require_explicit_opt_in(self):
+        with self.assertRaisesRegex(MesenError, "MESEN_ALLOW_WRITES=1"):
+            self.plugin.memory_write({"memory_type": "snesWorkRam", "address": 0, "bytes": [1]})
+        with self.assertRaisesRegex(MesenError, "MESEN_ALLOW_WRITES=1"):
+            self.plugin.cpu_state_set({"state": {"A": 1}})
+        with patch.dict("os.environ", {"MESEN_ALLOW_WRITES": "1"}):
+            writable = MesenPlugin(
+                Path("/fake/Mesen"), [self.root], bridge_factory=FakeBridge,
+                popen=self.plugin.popen,
+            )
+        writable.start({"rom_path": str(self.rom)})
+        try:
+            written = writable.memory_write(
+                {"memory_type": "snesWorkRam", "address": 4, "bytes": [1, 2, 3]}
+            )
+            self.assertTrue(written["mutated"])
+            self.assertEqual(written["write_opt_in"], "MESEN_ALLOW_WRITES=1")
+            updated = writable.cpu_state_set({"cpu_type": "spc", "state": {"A": 9}})
+            self.assertTrue(updated["updated"])
+            self.assertEqual(updated["cpu_type"], "spc")
+        finally:
+            writable.shutdown()
+
+    def test_breakpoints_can_be_listed_cleared_and_stop_a_step(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        added = self.plugin.breakpoint_add({
+            "memory_type": "snesPrgRom", "address": 0x8000,
+            "length": 4, "access": "exec", "cpu_type": "snes",
+        })
+        self.assertEqual(added["breakpoint_id"], "b1")
+        self.assertEqual(len(self.plugin.breakpoint_list()["breakpoints"]), 1)
+        self.assertEqual(self.plugin.breakpoint_clear({"breakpoint_id": "b1"})["removed"], 1)
+        self.plugin.breakpoint_add({"memory_type": "snesPrgRom", "address": 0x8000})
+        bridge = self.plugin.session.bridge
+        original = bridge.call
+        hit = {"breakpoint_id": "b2", "address": 0x8000, "access": "exec"}
+
+        def breakpoint_call(command, payload=""):
+            result = original(command, payload)
+            if command == "FRAME_ADVANCE":
+                result.update({
+                    "frames_advanced": 1, "frame": result["start_frame"] + 1,
+                    "breakpoint_hit": hit, "breakpoint_hits": [hit],
+                })
+            return result
+
+        bridge.call = breakpoint_call
+        with patch("server._signal_owned"):
+            result = self.plugin.frame_advance({"frames": 3})
+        self.assertTrue(result["breakpoint_stopped"])
+        self.assertEqual(result["breakpoint_hit"], hit)
+        self.assertIsNotNone(self.plugin.session)
+        with patch("server._signal_owned"):
+            self.assertEqual(self.plugin.breakpoint_clear({})["removed"], 1)
+
+    def test_generic_traces_are_session_local(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        started = self.plugin.trace_start({"cpu_type": "spc"})
+        self.assertEqual(started["trace_id"], "t1")
+        self.assertEqual(self.plugin.trace_list()["traces"][0]["trace_id"], "t1")
+        stopped = self.plugin.trace_stop({"trace_id": "t1"})
+        self.assertTrue(stopped["stopped"])
+        self.assertEqual(self.plugin.trace_list()["traces"], [])
+        with self.assertRaisesRegex(MesenError, "Unknown trace id"):
+            self.plugin.trace_stop({"trace_id": "t1"})
+
+    def test_cdl_reads_zero_indexed_flags_and_exports_inside_state(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = self.plugin.session.bridge
+        bridge.cdl_sizes["snesPrgRom"] = 4
+        bridge.cdl_data["snesPrgRom"] = bytes([0, 1, 3, 8])
+        result = self.plugin.cdl_get({
+            "memory_type": "snesPrgRom", "offset": 0, "length": 4,
+        })
+        self.assertEqual([entry["address"] for entry in result["entries"]], [0, 1, 2, 3])
+        self.assertTrue(result["entries"][1]["code"])
+        self.assertTrue(result["entries"][2]["code"] and result["entries"][2]["data"])
+        self.assertTrue(result["entries"][3]["subEntryPoint"])
+        self.assertEqual(result["counts"]["coveredBytes"], 3)
+        self.assertEqual(result["counts"]["codeBytes"], 2)
+        self.assertIn("emulator-collected metadata", result["note"])
+        exported = self.plugin.cdl_export({"output_name": "probe"})
+        target = Path(exported["path"])
+        self.assertEqual(target.parent, self.root / "state/cdl-exports")
+        self.assertEqual(json.loads(target.read_text())["memorySize"], 4)
+        self.assertEqual(exported["sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(MesenError, "safe filename"):
+            self.plugin.cdl_export({"output_name": "../outside"})
+
+    def test_cdl_window_markers_are_session_local_and_non_controlling(self):
+        self.plugin.start({"rom_path": str(self.rom), "session": "cdl-a"})
+        self.plugin.start({"rom_path": str(self.rom), "session": "cdl-b"})
+        started = self.plugin.cdl_start({"session": "cdl-a"})
+        self.assertTrue(started["active"])
+        self.assertIn("continuously", started["note"])
+        self.assertFalse(self.plugin.sessions["cdl-b"].cdl_active)
+        result = self.plugin.cdl_get({"session": "cdl-a", "length": 2})
+        self.assertTrue(result["active"])
+        self.assertEqual(
+            FakeBridge.instances[0].calls[-1][0], "CDL_DUMP"
+        )
+        stopped = self.plugin.cdl_stop({"session": "cdl-a"})
+        self.assertFalse(stopped["active"])
+        self.assertFalse(self.plugin.cdl_get({"session": "cdl-a", "length": 2})["active"])
+
+    def test_cdl_rejects_invalid_windows_and_transport(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with self.assertRaisesRegex(MesenError, "length must be an integer"):
+            self.plugin.cdl_get({"length": 0})
+        with self.assertRaisesRegex(MesenError, "memory_type must be one of"):
+            self.plugin.cdl_get({"memory_type": "bogus"})
+        with patch.object(self.plugin, "_call_while_running", return_value={"data": 7}), \
+                self.assertRaisesRegex(MesenError, "invalid CDL response"):
+            self.plugin.cdl_get({})
+        short = base64.b64encode(b"\x00").decode("ascii")
+        with patch.object(self.plugin, "_call_while_running", return_value={"data": short}), \
+                self.assertRaisesRegex(MesenError, "response length did not match"):
+            self.plugin.cdl_get({"length": 2})
+        with self.assertRaisesRegex(MesenError, "memory_type must be one of"):
+            self.plugin.cdl_export({"memory_type": "bogus"})
+        with patch.object(self.plugin, "_call_while_running", return_value={"size": "bad"}), \
+                self.assertRaisesRegex(MesenError, "invalid CDL region size"):
+            self.plugin.cdl_export({})
+        with patch.object(self.plugin, "_call_while_running",
+                          return_value={"size": 16 * 1024 * 1024 + 1}), \
+                self.assertRaisesRegex(MesenError, "exceeds the configured export limit"):
+            self.plugin.cdl_export({})
+        with patch.object(self.plugin, "_call_while_running",
+                          side_effect=[{"size": 4}, {"data": 7}]), \
+                self.assertRaisesRegex(MesenError, "invalid CDL export chunk"):
+            self.plugin.cdl_export({})
+        with patch.object(self.plugin, "_call_while_running",
+                          side_effect=[{"size": 4}, {"data": short}]), \
+                self.assertRaisesRegex(MesenError, "export chunk had the wrong length"):
+            self.plugin.cdl_export({})
+
+    def test_session_shutdown_all_stops_every_owned_session(self):
+        self.plugin.start({"rom_path": str(self.rom), "session": "one"})
+        self.plugin.start({"rom_path": str(self.rom), "session": "two"})
+        result = self.plugin.shutdown({"session": "*"})
+        self.assertTrue(result["stopped"])
+        self.assertEqual(
+            {item["session"] for item in result["sessions"]}, {"one", "two"}
+        )
+        self.assertEqual(self.plugin.sessions, {})
+        self.assertIsNone(self.plugin.session)
+
+    def test_nes_chr_cdl_bit_means_drawn_not_executed(self):
+        entries, ranges, counts = self.plugin._cdl_summary(bytes([1, 0, 3]), "nesChrRom", 0x2000)
+        self.assertTrue(entries[0]["drawn"])
+        self.assertNotIn("code", entries[0])
+        self.assertEqual(entries[0]["address"], 0x2000)
+        self.assertEqual(counts["drawnBytes"], 2)
+        self.assertEqual(counts["codeBytes"], 0)
+        self.assertEqual(ranges[0]["classification"], "drawn")
+
+    def test_input_latches_and_port_specific_controller_input(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        latched = self.plugin.input_set({"buttons": {"A": True, "B": False}})
+        self.assertTrue(latched["active"])
+        self.assertEqual(self.plugin.input_get({})["desired"], {"a": True})
+        with patch("server._signal_owned"):
+            pressed = self.plugin.input({
+                "buttons": ["A"], "duration_frames": 3, "port": 1, "subport": 2,
+            })
+        self.assertEqual(pressed["port"], 1)
+        self.assertEqual(FakeBridge.instances[0].calls[-1], ("INPUT", "3\ta\t1\t2"))
+        with self.assertRaisesRegex(MesenError, "button values must be booleans"):
+            self.plugin.input_set({"buttons": {"A": "yes"}})
+
+    def test_console_state_and_rom_info_report_session_metadata(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        state = self.plugin.console_state()
+        self.assertEqual(state["session"], "ses1")
+        self.assertEqual(state["state"]["consoleType"], "Snes")
+        info = self.plugin.rom_info()
+        self.assertEqual(info["configured_rom_path"], str(self.rom))
+        self.assertEqual(info["rom_info"]["name"], "game.sfc")
+
+    def test_frame_advance_reset_invalidates_states_and_steps_after_reset(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with patch("server._signal_owned"):
+            self.plugin.savestate_create({})
+            result = self.plugin.frame_advance({"frames": 2, "reset": True})
+        self.assertTrue(result["reset"])
+        self.assertEqual(
+            FakeBridge.instances[0].calls[-2:],
+            [("RESET", ""), ("FRAME_ADVANCE", "2")],
+        )
+        with self.assertRaisesRegex(MesenError, "Unknown save-state"):
+            self.plugin.savestate_restore({"savestate_id": "s1"})
+
+
 class BridgeProtocolTests(unittest.TestCase):
     def setUp(self):
         self.reader, self.writer = socket.socketpair()
@@ -989,10 +1488,23 @@ class McpProtocolTests(unittest.TestCase):
 
     def test_every_declared_tool_dispatches_to_its_handler(self):
         plugin = MagicMock()
+        sample_args = {
+            "session_start": {"rom_path": "/allowed/game.sfc"},
+            "controller_input": {"buttons": ["A"]},
+            "trace_frames": {"frames": 1, "x_address": 0, "y_address": 1, "sprite_slot": 0},
+            "trace_stop": {"trace_id": "t1"},
+            "savestate_restore": {"savestate_id": "s1"},
+            "cpu_state_set": {"state": {"A": 1}},
+            "memory_read": {"memory_type": "snesWorkRam", "address": 0},
+            "memory_dump": {"memory_type": "snesWorkRam", "length": 1},
+            "memory_write": {"memory_type": "snesWorkRam", "address": 0, "bytes": [1]},
+            "watch_add": {"memory_type": "snesWorkRam", "address": 0},
+            "breakpoint_add": {"memory_type": "snesPrgRom", "address": 0},
+        }
         for tool in server.TOOLS:
             name = tool["name"]
             with self.subTest(tool=name):
-                server._dispatch(plugin, name, {})
+                server._dispatch(plugin, name, sample_args.get(name, {}))
         self.assertEqual(plugin.start.call_count, 1)
         self.assertEqual(plugin.shutdown.call_count, 1)
         self.assertEqual(plugin.frame_advance.call_count, 1)
@@ -1001,16 +1513,21 @@ class McpProtocolTests(unittest.TestCase):
 
     def test_serve_handles_requests_errors_notifications_and_shutdown(self):
         requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "ping"},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
              "params": {"name": "session_status"}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-             "params": {"name": "frame_advance", "arguments": {"frames": 0}}},
+             "params": {"name": "frame_advance", "arguments": {"frames": 1}}},
             {"jsonrpc": "2.0", "id": 6, "method": "unknown"},
             {"jsonrpc": "2.0", "method": "unknown"},
+            {"jsonrpc": "2.0", "method": "ping"},
+            {"jsonrpc": "2.0", "method": "tools/list"},
+            {"jsonrpc": "2.0", "method": "tools/call",
+             "params": {"name": "session_status"}},
         ]
         plugin = MagicMock()
         plugin.status.return_value = {"frame": 2}
@@ -1027,12 +1544,15 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual(messages[3]["result"]["structuredContent"], {"frame": 2})
         self.assertTrue(messages[4]["result"]["isError"])
         self.assertIn("bad frames", messages[4]["result"]["content"][0]["text"])
-        self.assertEqual(messages[5]["result"]["error"]["code"], -32601)
+        self.assertEqual(messages[5]["error"]["code"], -32601)
+        self.assertNotIn("result", messages[5])
         plugin.shutdown.assert_called_once()
 
-    def test_serve_recovers_from_bad_json_and_unexpected_handler_failure(self):
+    def test_serve_uses_protocol_errors_and_fresh_ids(self):
         requests = (
-            "not json\n"
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping"}) + "\n"
+            + "not json\n"
+            + "[]\n"
             + json.dumps({"id": 7, "method": "tools/call", "params": {"name": "session_status"}}) + "\n"
             + json.dumps({"id": 8, "method": "ping"}) + "\n"
         )
@@ -1043,11 +1563,65 @@ class McpProtocolTests(unittest.TestCase):
                 patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
             server.serve(plugin)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [7, 8])
-        self.assertEqual(replies[0]["result"]["error"]["code"], -32603)
-        self.assertEqual(replies[1]["result"], {})
+        self.assertEqual([reply["id"] for reply in replies], [6, None, None, 7, 8])
+        self.assertEqual(replies[0]["result"], {})
+        self.assertEqual(replies[1]["error"]["code"], -32700)
+        self.assertEqual(replies[2]["error"]["code"], -32600)
+        self.assertEqual(replies[3]["error"]["code"], -32603)
+        self.assertEqual(replies[4]["result"], {})
+        for reply in replies[1:4]:
+            self.assertNotIn("result", reply)
+        self.assertIn("parse failed", errors.getvalue())
         self.assertIn("request failed", errors.getvalue())
         plugin.shutdown.assert_called_once()
+
+    def test_tools_declare_structured_output_annotations_and_session_support(self):
+        names = {tool["name"] for tool in server.TOOLS}
+        self.assertEqual(len(names), len(server.TOOLS))
+        for tool in server.TOOLS:
+            with self.subTest(tool=tool["name"]):
+                self.assertEqual(tool["outputSchema"]["type"], "object")
+                self.assertEqual(
+                    set(tool["annotations"]),
+                    {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"},
+                )
+                self.assertIn("session", tool["inputSchema"]["properties"])
+                self.assertFalse(tool["annotations"]["openWorldHint"])
+        self.assertIn("cdl_start", names)
+        self.assertIn("cdl_stop", names)
+        self.assertIn("cdl_get", names)
+        self.assertIn("cdl_export", names)
+        self.assertIn("breakpoint_add", names)
+        self.assertIn("trace_start", names)
+
+    def test_initialize_negotiates_protocol_version(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "id": 2, "method": "initialize",
+             "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "initialize",
+             "params": {"protocolVersion": "1999-01-01"}},
+        ]
+        output = io.StringIO()
+        with patch("server.sys.stdin", io.StringIO("".join(json.dumps(item) + "\n" for item in requests))), \
+                patch("server.sys.stdout", output):
+            server.serve(MagicMock())
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([reply["result"]["protocolVersion"] for reply in replies],
+                         ["2025-06-18", "2025-03-26", "2025-06-18"])
+
+    def test_unknown_arguments_are_rejected_before_handler_runs(self):
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "session_status", "arguments": {"bogus": 1}}}]
+        plugin = MagicMock()
+        output = io.StringIO()
+        with patch("server.sys.stdin", io.StringIO(json.dumps(requests[0]) + "\n")), \
+                patch("server.sys.stdout", output):
+            server.serve(plugin)
+        reply = json.loads(output.getvalue())
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("unknown argument", reply["result"]["content"][0]["text"])
+        plugin.status.assert_not_called()
 
     def test_signal_checks_only_owned_alive_process(self):
         process = FakeProcess(87)

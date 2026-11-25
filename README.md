@@ -1,96 +1,239 @@
 # Mesen MCP plugin for Craft Anything
 
-Standalone stdio MCP server. This is an external plugin; it does not add tools to Craft Anything's built-in source or registry.
+Standalone stdio MCP server for headless MesenCE 2.2.1. This is an external
+plugin; it does not add tools to Craft Anything's built-in source or registry.
 
-It uses MesenCE 2.2.1's documented `--testRunner` entry point and Lua API (`inputPolled`, `setInput`, `getState`, `getCpuState`, `read`, `getMemorySize`, memory callbacks, frame stepping, and save states). The Lua bridge listens only on a random `127.0.0.1` port. The server starts and signals only its own Mesen child process. Pause/resume use `SIGSTOP`/`SIGCONT` on that owned child. Controller duration and frame advancement are expressed in emulated frames, not estimated milliseconds. Input calls complete only after the requested frames have elapsed and the buttons are released. Input and frame advancement hold Mesen at a `codeBreak` boundary until the next control request acknowledges and resumes it; if frame advancement never responds, the plugin terminates the unresponsive owned session so subsequent calls do not hang on a stale bridge. Save states are held in Mesen memory and are scoped to the current session.
+The server launches and owns one or more Mesen `--testRunner` processes. Each
+process runs `src/bridge.lua`, which connects to a private random loopback port
+and is the only command endpoint. Mesen stdout/stderr never enters MCP stdout,
+the server signals only processes it created, and it never attaches to unrelated
+emulator instances. Frame stepping, controller duration, traces, and replay are
+measured in exact emulated frames rather than host time.
 
-The read-only debugger surface includes CPU state, bounded reads from named SNES memory regions, and access watches (`read`, `write`, or `exec`). Watches cover at most 256 bytes each, are limited to eight active watches, and retain at most 256 events total; later hits are counted in `dropped_events`. Events include the access, address/value, frame, and CPU PC/bank/cycle when available. No memory-write tool is exposed, so these debugger tools inspect the running game without patching RAM or ROM.
+The local surface is the **evidence-grade** combination of Mesen's debugger API
+with fail-closed capture checks:
 
-`reset` uses Mesen's Lua reset API on the owned session and invalidates MCP
-save-state IDs. Save-state creation reports the opaque Mesen blob's byte count
-and first 16 bytes in hex for format fingerprinting; the blob remains in
-memory and is not exported. `raw_screen` exports Mesen's console output buffer as
-ARGB8888 bytes, with width, height, reported frame, and SHA-256. This is
-pixel output, **not** native SNES PPU palette/index state; the output may
-advance between a separate frame-step call and capture, so its reported frame
-must be used when comparing frames. For frame-aligned capture use
-`frame_advance` with `capture_raw: true`; it captures at the end-frame
-boundary by default (`capture_mode: "code_break"` is available explicitly
-for diagnosis). A missing or wrong-frame end-frame capture fails closed rather
-than silently substituting the code-break buffer. Neither command changes the ROM.
+- SNES, NES, PC Engine (including CD-ROM² cue sheets), and GBA sessions.
+- Named concurrent sessions with isolated state directories; omitting `session`
+  continues to address the default active session.
+- Central argument validation, protocol-version negotiation, tool annotations,
+  and structured output schemas.
+- CPU state for main, SPC, NES, PC Engine, and GBA CPUs; bounded memory reads;
+  named-memory aliases for each supported console; watches; breakpoints; generic
+  frame/clock/cycle trace windows; CDL markers, reads, and exports.
+- Controller input latches, port/subport addressing, and bounded button presses
+  that are applied from Mesen's `inputPolled` callback and released after an
+  exact number of frames.
+- Atomic end-frame ARGB8888 capture with fail-closed frame-boundary checks. The
+  optional bundle captures full SNES WRAM, VRAM, CGRAM, and OAM plus PC and the
+  same-boundary 4 KiB state sample inside one end-frame callback.
+- In-memory save states, raw SPC snapshots with referenced BRR samples, and
+  decoded SNES tile atlases.
 
-`frame_advance(capture_raw=true,capture_bundle=true)` captures ARGB, PC,
-the sampled 4 KiB of work RAM, and full WRAM/VRAM/CGRAM/OAM *inside the same
-end-frame callback*. Earlier capture builds paired end-frame ARGB with a
-later code-break RAM sample; their hashes were not an atomic state record.
-`trace_frames` returns consecutive end-frame readings for two specified
-work-RAM byte offsets and one OAM sprite slot during a single frame-step.
-Those offsets are caller hypotheses, not identified gameplay fields.
-Save-state restore still does **not** imply pixel-repeatability for every
-scene: a four-game pilot exposed intermittent restored-state raw ARGB
-differences with identical captured memory and state traces. Fail such
-replays rather than equating bundle equality with framebuffer equality.
-`runtime_info` reports Mesen's effective region, clock rate, output/visible
-dimensions and overscan; it is not a replacement for recording private
-settings (such as the configured video filter).
-`frame_advance(capture_raw=true)` also hashes a same-boundary observable-state
-sample: SNES PC encoded as little-endian uint32 followed by the first 4096 bytes
-of SNES work RAM. `sampled_state_sha256` and `sampled_workram_sha256` are
-SHA-256 digests of that sample; this is not a complete emulator save-state or
-an identified gameplay-state schema. Fresh starts can differ in work RAM even
-when the same frame produces matching console-output pixels.
+The default surface is read-only with respect to emulated program state.
+`memory_write` and `cpu_state_set` are available only when the server process is
+started with `MESEN_ALLOW_WRITES=1`; they are never used implicitly.
+`input_set` changes emulated controller state, not program memory. CDL exports
+are written only inside the server-owned session state directory; callers cannot
+supply arbitrary filesystem paths.
 
-Read-only asset exports are also available. `memory_dump` returns up to 1 MiB of a named region as base64 with SHA-256 metadata (repeat with adjusted address for larger regions). `graphics_extract` captures VRAM, CGRAM, and OAM together, includes the raw bytes as base64, and renders all VRAM as an 8x8 planar tile atlas in 2bpp, 4bpp, or 8bpp with a selected CGRAM palette. `sound_extract` returns a standard 66,048-byte SPC v0.30 snapshot and raw BRR samples referenced by current DSP voice SRCN registers. These are sound-chip/sample assets, not a rendered WAV; Mesen's exposed Lua API has no audio-stream recording function. The SPC snapshot can be saved directly as a `.spc` file; the BRR sample entries can be saved as `.brr`.
+## Sessions and deterministic control
 
-Example MCP calls:
+Every tool accepts an optional `session` string. Omit it to use the default
+active session, or pass the same name consistently to address a named session.
+`session_status(session="*")` lists all sessions and
+`session_shutdown(session="*")` stops all sessions owned by this server. Watches,
+breakpoints, traces, input latches, CDL markers, and save states are
+session-local. Stale or unknown IDs fail; IDs are never reused within a session.
+
+`frame_advance(frames=N)` advances exactly N frames. `reset=true` resets first,
+then performs an ordinary exact frame step, and invalidates save-state IDs. A
+breakpoint can stop a step early; the result then includes `breakpoint_hit` and
+`breakpoint_stopped`, and the requested frame count must not be assumed.
+
+`session_start(hold=true)` stops at the initial start-frame boundary before game
+code runs. The session reports `state="held"`; watches, breakpoints, CDL markers,
+and input latches can be armed in that state. `session_resume()` releases the
+hold explicitly, and any execution request (`frame_advance`, `controller_input`,
+`trace_frames`, `reset`) releases it automatically. Mesen may report that initial
+boundary as frame `1`; compare the held frame before and after setup rather than
+assuming a zero frame counter.
+
+Startup writes a private Mesen settings file with unfiltered video, bilinear
+interpolation disabled, zero-initialized RAM, frame skipping disabled where
+exposed, deterministic NES mapper/CPU-PPU alignment where exposed, and an
+attached port-1 controller. Compare observed frame number, CPU state, and
+hashes rather than host timing or private Mesen settings.
+
+After frame stepping, input, and tracing, Mesen is held at a stable code-break
+boundary until the next control request acknowledges it. Save-state operations
+are held after an exec callback and use a `SIGSTOP` on the owned child until the
+operation completes. A failed step is treated as unsafe: only the unresponsive
+owned session is stopped, so later calls do not hang on a stale bridge.
+
+Save-state restore is not a universal pixel-repeatability guarantee. Equal
+captured memory does not prove equal ARGB output, and fresh starts can differ in
+work RAM even when pixels match. Fail such replays rather than equating the two.
+
+## Capture and asset semantics
+
+`raw_screen` returns Mesen's console-output ARGB8888 buffer with width, height,
+reported frame, and SHA-256. It is rendered output, **not** native SNES PPU
+palette/index state, and a separate step followed by capture can advance to a
+different frame. For frame-aligned evidence use
+`frame_advance(capture_raw=true, capture_mode="end_frame")`. The server fails
+closed if the capture boundary or `start_frame + frames == frame` check fails;
+`capture_mode="code_break"` is an explicit diagnostic mode.
+
+`frame_export(output_name)` writes the current console frame as a P6 RGB file
+inside the session's `state_dir/exports` and returns its path, frame, byte count,
+and SHA-256. It accepts only a safe 1–64 character filename, never an arbitrary
+host path, and derives RGB from the same ARGB8888 console buffer used by
+`raw_screen` by discarding alpha. Use a paused session or a frame-aligned capture
+when exact file comparison matters.
+
+`frame_advance(capture_raw=true, capture_bundle=true)` requires end-frame mode
+and captures ARGB, PC, the sampled 4 KiB of work RAM, full WRAM (131072 bytes),
+VRAM (65536), CGRAM (512), and OAM (544) in the same end-frame callback. Earlier
+builds paired end-frame ARGB with a later RAM sample; those hashes were not an
+atomic state record.
+
+`memory_dump` returns up to 1 MiB of a named region as base64 with SHA-256
+metadata; repeat with adjusted addresses for larger regions. `graphics_extract`
+captures VRAM, CGRAM, and OAM together and renders all VRAM as an 8x8 planar
+tile atlas in 2bpp, 4bpp, or 8bpp with a selected CGRAM palette.
+`sound_extract` returns a 66,048-byte SPC v0.30 snapshot and raw BRR samples
+referenced by current DSP voice SRCN registers. These are sound-chip/sample
+assets, not a rendered WAV; Mesen's exposed Lua API has no audio-stream
+recording function.
+
+## Code/data logger (CDL)
+
+`cdl_start` and `cdl_stop` mark a session's intended coverage window. Mesen's
+Lua API has no CDL on/off switch; collection is continuous. `cdl_get` reads a
+zero-indexed window: entry 0 describes byte `offset` of the requested memory
+type. `cdl_export` writes a full JSON map for a PRG/CHR region inside the
+session state directory.
+
+For non-CHR regions the flags are `code`, `data`, `jumpTarget`, and
+`subEntryPoint`. They are emulator-collected metadata, not a disassembler result
+or proof that a byte was executed as an instruction. `counts.coveredBytes` is a
+covered-byte metric, not execution coverage or an executed-instruction count;
+summarize the flags separately. For NES CHR ROM, bit `0x01` means `drawn`, so
+the bridge reports `drawn`/`drawnBytes` and never calls it executed code.
+
+## Tools
+
+Local tool names are listed below. An MCP host may prefix them with the server
+id, for example `mesen_`.
+
+| Group | Tools |
+| --- | --- |
+| Session | `session_start`, `session_status`, `session_pause`, `session_resume`, `session_shutdown`, `reset`, `rom_info`, `runtime_info`, `console_state` |
+| Execution and input | `controller_input`, `input_set`, `input_get`, `frame_advance`, `trace_frames`, `trace_start`, `trace_stop`, `trace_list` |
+| Output and assets | `screen_capture`, `raw_screen`, `frame_export`, `graphics_extract`, `sound_extract` |
+| Inspection and debugging | `cpu_state`, `cpu_state_set`, `memory_read`, `memory_dump`, `memory_write`, `watch_add`, `watch_list`, `watch_clear`, `breakpoint_add`, `breakpoint_list`, `breakpoint_clear` |
+| CDL | `cdl_start`, `cdl_stop`, `cdl_get`, `cdl_export` |
+| Replay | `savestate_create`, `savestate_restore` |
+
+Key signatures, in addition to the optional `session`:
+
+- `session_start(rom_path, hold=false)`; `frame_advance(frames=1, capture_raw=false, capture_mode?, capture_bundle=false, reset=false)`, where `capture_mode` defaults to `end_frame` for raw capture and `code_break` otherwise.
+- `frame_export(output_name='frame')` writes `state_dir/exports/<output_name>.p6` and returns its hash and frame metadata.
+- `controller_input(buttons, duration_frames=15, port=0, subport=0)`; `input_set(port=0, subport=0, buttons={name: bool})`; `input_get(port=0, subport=0)`.
+- `trace_frames(frames, x_address, y_address, sprite_slot)`; `trace_start(cpu_type?)`; `trace_stop(trace_id)`; `trace_list()`.
+- `memory_read(memory_type, address, length=16)` (max 256 bytes); `memory_dump(memory_type, address=0, length)` (max 1 MiB); `memory_write(memory_type, address, bytes)` (opt-in).
+- `cpu_state(cpu_type?)`; `cpu_state_set(cpu_type?, state)` (opt-in).
+- `watch_add(memory_type, address, length=1, access='write')`; `watch_clear(watch_id?)`.
+- `breakpoint_add(memory_type, address, length=1, access='exec', cpu_type?)`; `breakpoint_clear(breakpoint_id?)`.
+- `cdl_get(memory_type?, offset=0, length=256)`; `cdl_export(memory_type?, output_name='cdl')`.
+- `savestate_create()`; `savestate_restore(savestate_id)`.
+
+Watches are bounded to eight active ranges of at most 256 bytes each and retain
+at most 256 events; later hits are counted in `dropped_events`. Breakpoints are
+bounded to eight active ranges of at most 4096 bytes and also retain a bounded
+event history. Invalid argument names are rejected centrally with
+typo suggestions.
+
+Compared with other Mesen MCP designs, this server supports both useful
+workflows in safer forms: frame output is available inline
+(`screen_capture`, `raw_screen`) and as a state-directory-only P6 file
+(`frame_export`), never at an arbitrary caller path; CDL exports are likewise
+confined to `state_dir/cdl-exports`. A session can also be held before game code
+runs with `session_start(hold=true)`, or instrumented from
+`frame_advance(reset=true, frames=N)` without a startup hold. Both paths preserve
+session-local state and explicit release semantics.
+
+Example MCP requests:
 
 ```json
-{"name":"mesen_cpu_state","arguments":{}}
-{"name":"mesen_frame_advance","arguments":{"frames":1}}
-{"name":"mesen_frame_advance","arguments":{"frames":120,"capture_raw":true}}
-{"name":"mesen_reset","arguments":{}}
-{"name":"mesen_raw_screen","arguments":{}}
-{"name":"mesen_controller_input","arguments":{"buttons":["A"],"duration_frames":12}}
-{"name":"mesen_savestate_create","arguments":{}}
-{"name":"mesen_savestate_restore","arguments":{"savestate_id":"s1"}}
-{"name":"mesen_memory_read","arguments":{"memory_type":"snesWorkRam","address":0,"length":16}}
-{"name":"mesen_memory_dump","arguments":{"memory_type":"snesVideoRam","address":0,"length":65536}}
-{"name":"mesen_graphics_extract","arguments":{"bpp":4,"palette_index":0,"columns":16}}
-{"name":"mesen_sound_extract","arguments":{}}
-{"name":"mesen_watch_add","arguments":{"memory_type":"snesWorkRam","address":0,"length":16,"access":"write"}}
-{"name":"mesen_watch_list","arguments":{}}
-{"name":"mesen_watch_clear","arguments":{}}
+{"name":"mesen_session_start","arguments":{"session":"run1","rom_path":"/absolute/path/to/game.sfc"}}
+{"name":"mesen_frame_advance","arguments":{"session":"run1","frames":120,"capture_raw":true}}
+{"name":"mesen_controller_input","arguments":{"session":"run1","buttons":["A"],"duration_frames":12}}
+{"name":"mesen_breakpoint_add","arguments":{"session":"run1","memory_type":"snesPrgRom","address":32768}}
+{"name":"mesen_cdl_start","arguments":{"session":"run1"}}
+{"name":"mesen_cdl_get","arguments":{"session":"run1","memory_type":"snesPrgRom","offset":0,"length":4096}}
+{"name":"mesen_cdl_export","arguments":{"session":"run1","output_name":"run1-prg"}}
+{"name":"mesen_frame_export","arguments":{"session":"run1","output_name":"run1-frame"}}
+{"name":"mesen_session_start","arguments":{"session":"armed","rom_path":"/absolute/path/to/game.sfc","hold":true}}
+{"name":"mesen_watch_add","arguments":{"session":"armed","memory_type":"snesWorkRam","address":0,"length":256}}
+{"name":"mesen_session_resume","arguments":{"session":"armed"}}
 ```
 
-`cpu_state` returns Mesen's scalar CPU state (including registers such as `a`, `x`, `y`, `pc`, `k`, `sp`, `ps`, and `cycleCount`). Watch callbacks observe actual emulated CPU accesses; debugger-side memory reads are separate inspection requests.
+The prompt-side guides in `skills/mesen-emulator`, `skills/mesen-debug`, and
+`skills/mesen-codedata` explain recommended workflows. The dependency-free
+helper at `skills/mesen-emulator/scripts/mesen_client.py` starts the server,
+performs the MCP handshake, and calls tools over stdio.
 
 ## Requirements
 
-- Python 3.11+, [uv](https://docs.astral.sh/uv/) for the locked developer tools, and a compatible Mesen executable. `make setup` restores the development dependencies from `uv.lock` and downloads the latest [MesenCE](https://github.com/nesdev-org/MesenCE/releases) **compiled binary release asset**, not the source archive: Linux x64/ARM64, macOS Intel/Apple Silicon, or Windows (2.2.1 at the time of writing). It skips downloading when an executable `MESEN_BIN` override or a local installation already exists. The MCP server's actual emulator lifecycle has only been verified on Linux and uses POSIX process signals; downloading a binary on macOS or Windows does not imply the whole MCP server is supported there.
-- A private Mesen config folder is used, with Lua I/O and network access enabled only for this managed test-runner process. The normal Mesen settings are not changed.
-- A ROM directory allowlist. By default, the server uses `roms/` in its **current working directory** (the directory from which the MCP client launches it); create that directory before starting the server. Set `MESEN_ROM_ROOTS` to override the default with one or more existing directories separated by the platform path separator. Only existing `.sfc`, `.smc`, or `.zip` files under these roots are accepted. A ZIP must contain exactly one bounded-size SNES ROM; it is extracted to plugin state and the original archive is left untouched.
-- Craft Anything configured to start a local stdio MCP server.
+- Python 3.11+, [uv](https://docs.astral.sh/uv/) for locked developer tools, and
+  a compatible Mesen executable. `make setup` restores development dependencies
+  and downloads a published MesenCE compiled binary release asset when needed;
+  it skips the download if `MESEN_BIN` or a local installation exists. The
+  emulator lifecycle is verified on Linux and uses POSIX process signals.
+- A private Mesen config folder is used per session, with Lua I/O and network
+  access enabled only for the managed test-runner process. Normal Mesen settings
+  are not changed.
+- A ROM directory allowlist. By default the server uses `roms/` in its current
+  working directory. Set `MESEN_ROM_ROOTS` to one or more existing directories
+  separated by the platform path separator. ROM paths sent to tools must be
+  absolute and inside those roots. Supported extensions are `.sfc`, `.smc`,
+  `.nes`, `.fds`, `.pce`, `.sgx`, `.cue`, `.gba`, and a bounded ZIP containing
+  exactly one ROM. CUE track files must stay inside the CUE's directory.
+- PC Engine CD sessions require a user-supplied System Card 3 image. Set
+  `MESEN_PCECD_FIRMWARE` to a file inside `MESEN_FIRMWARE_ROOTS` (which defaults
+  to the ROM roots). The server copies it only into that session's private
+  Mesen home.
+- Optional: set `MESEN_PCE_TURBOTAP=1` for two-player PC Engine sessions whose
+  controllers are addressed as `port=0, subport=0/1`. Stock MesenCE 2.2.1 may
+  require the upstream Lua input-subport fix for three-argument `setInput`; this
+  repo does not vendor emulator patches.
+- `MESEN_ALLOW_WRITES=1` only when intentionally enabling `memory_write` and
+  `cpu_state_set`.
 
-Mesen's test runner is headless; it does not need X11 or `xvfb-run`. It runs at maximum emulation speed rather than displaying a normal interactive Mesen window. The capture tool returns the emulator-rendered frame as PNG.
-
-For example, if an MCP client launches the server with `/home/you/mygame` as its working directory and does not set `MESEN_ROM_ROOTS`, the default allowlist is `/home/you/mygame/roms`. An MCP configuration that sets `MESEN_ROM_ROOTS` (including the parent Compose example below) overrides this default. ROM paths sent to the tools must still be absolute.
-
-From this repository root, run `make setup` to restore the locked development environment and install the matching MesenCE binary under `mesen/`. The MCP server uses `mesen/Mesen` on Linux, `mesen/Mesen.app/Contents/MacOS/Mesen` on macOS, or `mesen/Mesen.exe` on Windows, relative to its own source directory regardless of the client's working directory. Set `MESEN_BIN` to an executable path to use a different build instead; `make setup` then verifies that override without downloading anything. `make clean` removes generated Python bytecode and coverage data but preserves `mesen/`. `make reset` runs `clean` then `setup`; an existing executable is retained, not upgraded. First-time emulator installation requires network access to GitHub and a binary release asset with a published SHA-256 digest. MesenCE's Linux and macOS release notes also require SDL2 to be installed separately.
+From the repository root, `make setup` installs the matching MesenCE binary
+under `mesen/`. The server uses `mesen/Mesen` on Linux,
+`mesen/Mesen.app/Contents/MacOS/Mesen` on macOS, or `mesen/Mesen.exe` on Windows
+relative to its own source directory. Set `MESEN_BIN` to use a different build.
+`make clean` removes generated Python bytecode and coverage data but preserves
+`mesen/`; `make reset` runs `clean` then `setup`. MesenCE Linux/macOS releases
+also require SDL2.
 
 ## Configure Craft Anything
 
-In a parent Craft Anything deployment with Compose, the image packages this plugin at `/plugins/mesen-mcp`; that deployment mounts the supplied Mesen binary at `/runtime/Mesen` and `crafty-projects` read-only at `/roms`. This repository does not contain a Compose file. The parent deployment's `ca` OpenCode entrypoint preconfigures the plugin as the `mesen` MCP server alongside Craft Anything, using `MESEN_BIN`, `MESEN_ROM_ROOTS`, and an ephemeral writable `MESEN_STATE_DIR` under `/tmp`. Its tools are available with the `mesen_` prefix.
-
-Regular `ca` runs also retain OpenCode's session database per working directory. The launcher hashes the current directory and mounts its OpenCode data under `~/.local/share/opencode-craft/<directory-key>`; rerunning `ca` from that directory resumes the same session history without mixing it with another directory. `ca --no-sync` remains a clean-room run and does not persist/use these sessions.
-
-Add the plugin to Craft Anything's config:
+In a parent Craft Anything deployment with Compose, the image can package this
+plugin at `/plugins/mesen-mcp`, mount the supplied Mesen binary at
+`/runtime/Mesen`, and mount read-only projects at `/roms`. The parent
+deployment's `ca` entrypoint can preconfigure the plugin as the `mesen` MCP
+server:
 
 ```toml
 [[plugins.mcp]]
 id = "mesen"
 name = "Mesen"
 command = "python3"
-args = ["/plugins/mesen-mcp/server.py"]
+args = ["/plugins/mesen-mcp/src/server.py"]
 env = {
   MESEN_BIN = "/runtime/Mesen",
   MESEN_ROM_ROOTS = "/roms",
@@ -99,70 +242,57 @@ env = {
 consent = true
 ```
 
-Or add it using the CLI from the parent Craft Anything deployment's Compose directory (that environment supplies those same runtime variables):
-
-```sh
-docker compose run --rm craft-anything plugins-add \
-  --id mesen --name Mesen --command python3 \
-  --args '["/plugins/mesen-mcp/server.py"]' \
-  --env '{"MESEN_BIN":"/runtime/Mesen","MESEN_ROM_ROOTS":"/roms","MESEN_STATE_DIR":"/tmp/craft-anything-mesen"}'
-```
-
-Keep `consent = true`: starting, sending input to, pausing, resuming, and stopping the emulator all require approval for each plugin call.
-
-From that same Compose directory, refresh and enable the plugin with:
-
-```sh
-docker compose run --rm craft-anything plugins-refresh --allow-run
-docker compose run --rm craft-anything plugins-list
-```
-
-The Compose OpenCode service starts Craft Anything MCP in Deep mode with all toolsets, so the names below are offered there. In another MCP client, enable the **`mesen` toolset**. Craft Anything prefixes server tool names with the plugin id. The exact names are:
-
-- `mesen_session_start`
-- `mesen_session_status`
-- `mesen_screen_capture`
-- `mesen_raw_screen`
-- `mesen_runtime_info`
-- `mesen_reset`
-- `mesen_controller_input`
-- `mesen_frame_advance`
-- `mesen_savestate_create`
-- `mesen_savestate_restore`
-- `mesen_cpu_state`
-- `mesen_memory_read`
-- `mesen_memory_dump`
-- `mesen_graphics_extract`
-- `mesen_sound_extract`
-- `mesen_watch_add`
-- `mesen_watch_list`
-- `mesen_watch_clear`
-- `mesen_session_pause`
-- `mesen_session_resume`
-- `mesen_session_shutdown`
-
-The server manages one session at a time. Repeating `session_start` for the same ROM returns that session; a different ROM is refused until shutdown. It does not attach to or inspect unrelated Mesen processes.
+Keep `consent = true`: starting, stepping, input, pausing, resuming, and
+stopping the emulator require approval for each plugin call. In another MCP
+client, enable the `mesen` toolset or point it directly at
+`src/server.py`.
 
 ## Tests and verification
 
-From the repository root, restore the locked development dependencies, then run the mock-backed unit tests and production coverage:
+Mock-backed tests need no ROM:
 
 ```sh
 make setup
 make unit-test
 make coverage
+make quality
 ```
 
-`make unit-test` runs both `src/` and `tests/` suites. `make coverage` runs both again under coverage and enforces the configured minimum in `pyproject.toml`; it does not use the earlier `make unit-test` result as coverage data. The mock-backed tests cover platform-specific emulator setup, Mesen path defaults and overrides, ROM-root defaults and overrides, ROM allowlisting, duplicate prevention, private unfiltered video settings, button validation, exact frame-duration input, frame advancement/resume and timeout recovery, reset and atomic raw-screen capture/transport, runtime-info responses, replay restore after inspection, and save-state lifecycle, as well as screenshot shape, CPU state, bounded reads and dumps, graphics extraction, SPC snapshot shape, and watches. Earlier real MesenCE 2.2.1 runs against `smbas.sfc` completed three repetitions of two bounded scenarios: restore → advance 120 frames → CPU/screenshot/status (frame 124, PC 32895, PNG SHA-256 `cbf36c32e7e76beb55a00caa9f48ef796b646e0c17fc7a650528c92486b3d360`), and restore → hold A for 12 frames → advance 10 frames → CPU/screenshot (input frames 4–16, step frames 17–27, PC 35787, PNG SHA-256 `30b016bf2271c93cfb7de4388c8914d5fac3079236d7cd0fb66449d82effb622`). A newer three-process run also captured identical 256×239 ARGB output at frame 123 inside `frame_advance(capture_raw=true)` (SHA-256 `5c37dd388e09ee490b9ad9e8aabc75bee2655bd94ad40a2674bbe07b3f0e844e`). These are bounded scenarios, not universal game determinism or native PPU palette parity.
+`make unit-test` runs both `src/` and `tests/` suites. `make coverage` enforces
+the configured minimum in `pyproject.toml`. The tests cover ROM allowlisting,
+bounded ZIP and CUE handling, private deterministic settings, multi-session
+isolation, exact frame/input semantics, fail-closed capture, breakpoints,
+watches, generic traces, CDL markers and metadata, opt-in writes, protocol
+negotiation, and centralized validation.
+
+The real-emulator smoke test is opt-in and skips cleanly without a ROM:
+
+```sh
+MESEN_ROM_ROOTS=/absolute/rom/directory \
+MESEN_TEST_ROM=/absolute/rom/directory/game.sfc \
+MESEN_BIN=/absolute/path/to/Mesen \
+python3 scripts/integration_smoke.py
+```
+
+It prints one structured JSON report and exits non-zero if any check fails.
+Earlier real MesenCE 2.2.1 runs against `smbas.sfc` completed bounded replay and
+input scenarios; those results demonstrate those scenarios only, not universal
+game determinism or native PPU palette parity.
+
+## Privacy and licensing
+
+Never commit ROMs, emulator binaries/firmware, save RAM, savestate blobs, CDL
+exports, captured game content, or extracted assets. Keep real ROMs outside the
+repo and pass them only through `MESEN_ROM_ROOTS` plus `MESEN_TEST_ROM` or an
+explicit absolute path.
+
+This wrapper is original code and does not vendor Mesen's GPL sources or third
+party patches. The emulator binary remains a separate user-supplied dependency.
 
 ## Makefile commands
-
-Run these from the repository root:
 
 ```sh
 make help       # List available targets and their descriptions
 make test       # Run unit tests, UI applicability check, and coverage
-make doc        # Regenerate docs/make-targets.md from Makefile target annotations
+make doc        # Regenerate docs/make-targets.md from Makefile annotations
 ```
-
-`make doc` maintains the generated target reference at a fixed 100-column width; see [CONTRIBUTING.md](CONTRIBUTING.md) for the locked uv workflow and direct `unittest` commands. Do not hand-edit the generated target reference.

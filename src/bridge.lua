@@ -26,7 +26,56 @@ local pending_input = nil
 local input_completion = nil
 local end_frame_capture = nil
 local last_end_frame_capture = nil
+local breakpoints = {}
+local breakpoint_events = {}
+local breakpoint_hits = {}
+local breakpoint_hits_dropped = 0
+local next_breakpoint_id = 1
+local next_trace_id = 1
+local active_traces = {}
+local input_latches = {}
+local active_input = {port = 0, subport = 0}
+local cdl_active = false
+-- Optional pre-first-frame boundary. Setup RPCs are serviced from startFrame
+-- while this is active; an explicit resume or execution request releases it.
+local initial_hold_active = os.getenv("MESEN_MCP_HOLD_START") == "1"
+local bridge_stopping = false
 local json_encode
+local take_breakpoint_json
+
+-- Mesen exposes Debug variants for some RAM regions in some builds. Accept the
+-- canonical names used by the MCP tool schemas and fall back when necessary.
+local memory_aliases = {
+  snesWorkRam = {"snesWorkRamDebug", "snesWorkRam"},
+  nesInternalRam = {"nesInternalRamDebug", "nesInternalRam"},
+  pceWorkRam = {"pceWorkRamDebug", "pceWorkRam"},
+  gbaIntWorkRam = {"gbaIntWorkRamDebug", "gbaIntWorkRam"},
+  gbaExtWorkRam = {"gbaExtWorkRamDebug", "gbaExtWorkRam"},
+}
+
+local function mem_type(name)
+  for _, candidate in ipairs(memory_aliases[name] or {name}) do
+    local value = emu.memType[candidate]
+    if value ~= nil then return value end
+  end
+  return nil
+end
+
+local function default_cpu_type()
+  local console = emu.getState().consoleType
+  if console == "Nes" then return emu.cpuType.nes end
+  if console == "PcEngine" then return emu.cpuType.pce end
+  if console == "Gba" then return emu.cpuType.gba end
+  return emu.cpuType.snes
+end
+
+local function default_memory_name()
+  local console = emu.getState().consoleType
+  if console == "Nes" then return "nesMemory" end
+  if console == "PcEngine" then return "pceMemory" end
+  if console == "Gba" then return "gbaMemory" end
+  return "snesMemory"
+end
 
 local function wait_for_frame_ack()
   peer:settimeout(0.5)
@@ -36,6 +85,12 @@ local function wait_for_frame_ack()
   end
   peer:settimeout(0)
   if ack == "FRAME_ACK" then emu.resume() end
+end
+
+local function release_initial_hold()
+  if not initial_hold_active then return false end
+  initial_hold_active = false
+  return true
 end
 
 local function send_line(line)
@@ -84,17 +139,19 @@ local function send_raw_screen(start_frame, frames_advanced)
     end
     state_sample = table.concat(sample)
   end
+  local breakpoint_json = take_breakpoint_json()
   send_line("RAW\t" .. width .. "\t" .. height .. "\t" ..
     tostring(emu.getState().frameCount or 0) .. "\t" .. #raw .. "\t" ..
     tostring(start_frame or -1) .. "\t" .. tostring(frames_advanced or 0) ..
     "\t" .. tostring(cpu and cpu.pc or -1) .. "\t" .. #state_sample ..
-    "\tcode_break")
+    "\tcode_break\t" .. #breakpoint_json)
   send_bytes(raw)
   if #state_sample > 0 then send_bytes(state_sample) end
+  if #breakpoint_json > 0 then send_bytes(breakpoint_json) end
 end
 
 local function read_region(name, count)
-  local memory_type = emu.memType[name]
+  local memory_type = mem_type(name)
   if not memory_type or emu.getMemorySize(memory_type) < count then return nil end
   local chunks = {}
   for address = 0, count - 1 do
@@ -146,15 +203,18 @@ local function capture_current_raw(bundle)
 end
 
 local function send_captured_raw(capture, start_frame, frames_advanced)
+  local breakpoint_json = take_breakpoint_json()
   send_line("RAW\t" .. capture.width .. "\t" .. capture.height .. "\t" ..
     tostring(capture.frame) .. "\t" .. #capture.raw .. "\t" ..
     tostring(start_frame or -1) .. "\t" .. tostring(frames_advanced or 0) ..
     "\t" .. tostring(capture.cpu_pc) .. "\t" .. #capture.state_sample ..
-    "\tend_frame\t" .. #(capture.bundle or "") .. "\t" .. #capture.ppu_json)
+    "\tend_frame\t" .. #(capture.bundle or "") .. "\t" .. #capture.ppu_json ..
+    "\t" .. #breakpoint_json)
   send_bytes(capture.raw)
   send_bytes(capture.state_sample)
   if capture.bundle then send_bytes(capture.bundle) end
   send_bytes(capture.ppu_json)
+  if #breakpoint_json > 0 then send_bytes(breakpoint_json) end
 end
 
 local function json_string(value)
@@ -234,48 +294,103 @@ local function push_watch_event(event)
   watch_events[#watch_events + 1] = event
 end
 
-local function set_buttons(names)
+local function with_breakpoints(result)
+  if #breakpoint_hits > 0 then
+    result.breakpoint_hits = breakpoint_hits
+    result.breakpoint_hit = breakpoint_hits[1]
+    breakpoint_hits = {}
+  end
+  if breakpoint_hits_dropped > 0 then
+    result.breakpoint_hits_dropped = breakpoint_hits_dropped
+    breakpoint_hits_dropped = 0
+  end
+  return result
+end
+
+take_breakpoint_json = function()
+  if #breakpoint_hits == 0 and breakpoint_hits_dropped == 0 then return "" end
+  local wrapper = with_breakpoints({})
+  local payload = {breakpoint_hits = wrapper.breakpoint_hits or {}}
+  if wrapper.breakpoint_hits_dropped then
+    payload.breakpoint_hits_dropped = wrapper.breakpoint_hits_dropped
+  end
+  return json_encode(payload)
+end
+
+local function cpu_type(name)
+  if not name or name == "" then return default_cpu_type() end
+  if name == "main" then return default_cpu_type() end
+  return emu.cpuType[name]
+end
+
+local function button_table(names)
+  local result = {}
+  for name in string.gmatch(names or "", "[^,]+") do result[name] = true end
+  return result
+end
+
+local function send_input(input)
+  if active_input.subport and active_input.subport ~= 0 then
+    emu.setInput(input, active_input.port, active_input.subport)
+  else
+    -- Stock MesenCE 2.2.1 handles the two-argument SNES form reliably;
+    -- the three-argument form is reserved for explicit subport requests.
+    emu.setInput(input, active_input.port or 0)
+  end
+end
+
+local function merged_active_input()
+  local input = {}
+  local key = tostring(active_input.port or 0) .. ":" .. tostring(active_input.subport or 0)
+  local latch = input_latches[key]
+  if latch then
+    for name, _ in pairs(latch.buttons) do input[name] = true end
+  end
+  for name, _ in pairs(pressed) do input[name] = true end
+  return input
+end
+
+local function set_buttons(names, port, subport)
   local next_pressed = {}
   for name in string.gmatch(names, "[^,]+") do
     next_pressed[name] = true
   end
+  if port ~= nil then active_input.port = port end
+  if subport ~= nil then active_input.subport = subport end
   local input = {}
   for name, _ in pairs(pressed) do input[name] = false end
   for name, _ in pairs(next_pressed) do input[name] = true end
-  emu.setInput(input, 0)
+  send_input(input)
   pressed = next_pressed
 end
 
-local function on_input_polled()
-  local chunk, err, partial = peer:receive("*l")
-  if chunk then
-    pending = pending .. chunk .. "\n"
-  elseif partial and #partial > 0 then
-    pending = pending .. partial
-  end
-
-  if pending:find("\n", 1, true) then
-    local command = pending:match("^(.-)\n")
-    pending = pending:sub(#command + 2)
-    local name, rest = command:match("^([^\t]+)\t?(.*)$")
-    if name == "INPUT" then
-      local frames, buttons = rest:match("^(%d+)\t(.*)$")
+local function handle_command(name, rest)
+  if name == "INPUT" then
+      local frames, buttons, port_text, subport_text =
+        rest:match("^(%d+)\t([^\t]+)\t?(%d*)\t?(%d*)$")
       frames = tonumber(frames)
+      local port = tonumber(port_text) or 0
+      local subport = tonumber(subport_text) or 0
       if frames and frames >= 1 and frames <= 300 and not pending_input then
         local state = emu.getState()
-        set_buttons(buttons)
+        release_initial_hold()
+        set_buttons(buttons, port, subport)
         release_after = frames + 1
+        breakpoint_hits = {}
+        breakpoint_hits_dropped = 0
         pending_input = {frames = frames, start_frame = state.frameCount}
       else
         send_line("ERR\tinvalid or overlapping frame duration")
       end
     elseif name == "FRAME_ADVANCE" or name == "FRAME_ADVANCE_CAPTURE" or
         name == "FRAME_ADVANCE_END_FRAME" or name == "FRAME_ADVANCE_END_FRAME_BUNDLE" then
-      local frames = tonumber(rest)
+      local frames_text = rest:match("^(%d+)$")
+      local frames = tonumber(frames_text)
       if not frames or frames < 1 or frames > 300 or frame_advance_pending then
         send_line("ERR\tinvalid or overlapping frame advance")
       else
         local state = emu.getState()
+        release_initial_hold()
         local end_frame = name == "FRAME_ADVANCE_END_FRAME" or name == "FRAME_ADVANCE_END_FRAME_BUNDLE"
         frame_advance_pending = {
           frames = frames, start_frame = state.frameCount,
@@ -283,6 +398,8 @@ local function on_input_polled()
           capture_end_frame = end_frame,
           capture_bundle = name == "FRAME_ADVANCE_END_FRAME_BUNDLE",
         }
+        breakpoint_hits = {}
+        breakpoint_hits_dropped = 0
         end_frame_capture = end_frame
         last_end_frame_capture = nil
         -- A one-frame ppuFrame step can break in the current frame before
@@ -300,10 +417,13 @@ local function on_input_polled()
           trace_pending or frame_advance_pending then
         send_line("ERR\tinvalid or overlapping per-frame trace")
       else
+        release_initial_hold()
         trace_pending = {
           frames = frames, start_frame = emu.getState().frameCount,
           x = x, y = y, sprite = sprite, samples = {},
         }
+        breakpoint_hits = {}
+        breakpoint_hits_dropped = 0
         emu.step(frames, emu.stepType.ppuFrame)
       end
     elseif name == "SAVESTATE_CREATE" then
@@ -316,7 +436,7 @@ local function on_input_polled()
           local request = next_state_callback
           next_state_callback = nil
           emu.removeMemoryCallback(request.reference, emu.callbackType.exec, 0, 0xFFFFFF,
-            emu.cpuType.snes, emu.memType.snesMemory)
+            default_cpu_type(), mem_type(default_memory_name()))
           local ok, state = pcall(emu.createSavestate)
           if ok and type(state) == "string" then
             saved_states[request.state_id] = state
@@ -335,7 +455,7 @@ local function on_input_polled()
           else
             send_line("ERR\tcould not create save state")
           end
-        end, emu.callbackType.exec, 0, 0xFFFFFF, emu.cpuType.snes, emu.memType.snesMemory)
+        end, emu.callbackType.exec, 0, 0xFFFFFF, default_cpu_type(), mem_type(default_memory_name()))
       end
     elseif name == "SAVESTATE_RESTORE" then
       local state_id = rest
@@ -347,7 +467,7 @@ local function on_input_polled()
           local request = next_state_callback
           next_state_callback = nil
           emu.removeMemoryCallback(request.reference, emu.callbackType.exec, 0, 0xFFFFFF,
-            emu.cpuType.snes, emu.memType.snesMemory)
+            default_cpu_type(), mem_type(default_memory_name()))
           local ok = pcall(emu.loadSavestate, saved_states[request.state_id])
           if ok then
             local emu_state = emu.getState()
@@ -359,12 +479,17 @@ local function on_input_polled()
           else
             send_line("ERR\tcould not restore save state")
           end
-        end, emu.callbackType.exec, 0, 0xFFFFFF, emu.cpuType.snes, emu.memType.snesMemory)
+        end, emu.callbackType.exec, 0, 0xFFFFFF, default_cpu_type(), mem_type(default_memory_name()))
       end
     elseif name == "RELEASE" then
       set_buttons("")
       release_after = 0
       send_line("OK")
+    elseif name == "RELEASE_HOLD" then
+      local released = release_initial_hold()
+      send_json({released = released, frame = emu.getState().frameCount})
+    elseif name == "HOLD_STATUS" then
+      send_json({hold_active = initial_hold_active, frame = emu.getState().frameCount})
     elseif name == "STATUS" then
       local state = emu.getState()
       send_line("STATUS\t" .. tostring(state.frameCount or 0) .. "\t" .. tostring(state.consoleType or "unknown"))
@@ -397,6 +522,7 @@ local function on_input_polled()
     elseif name == "RESET" then
       set_buttons("")
       release_after = 0
+      release_initial_hold()
       local ok, err = pcall(emu.reset)
       if ok then
         saved_states = {}
@@ -407,10 +533,15 @@ local function on_input_polled()
     elseif name == "RAW_SCREEN" then
       send_raw_screen()
     elseif name == "CPU_STATE" then
-      send_json(emu.getCpuState())
+      local ct = cpu_type(rest)
+      if not ct then
+        send_line("ERR\tunknown CPU type")
+      else
+        send_json(emu.getCpuState(ct))
+      end
     elseif name == "MEMORY_READ" then
       local memory_name, address_text, length_text = rest:match("^([^\t]+)\t(%d+)\t(%d+)$")
-      local memory_type = memory_name and emu.memType[memory_name]
+      local memory_type = memory_name and mem_type(memory_name)
       local address = tonumber(address_text)
       local length = tonumber(length_text)
       if not memory_type or not address or not length or length < 1 or length > 256 then
@@ -438,7 +569,7 @@ local function on_input_polled()
       end
     elseif name == "MEMORY_DUMP" then
       local memory_name, address_text, length_text = rest:match("^([^\t]+)\t(%d+)\t(%d+)$")
-      local memory_type = memory_name and emu.memType[memory_name]
+      local memory_type = memory_name and mem_type(memory_name)
       local address = tonumber(address_text)
       local length = tonumber(length_text)
       if not memory_type or not address or not length or length < 1 or length > 1048576 then
@@ -464,7 +595,7 @@ local function on_input_polled()
       }
       local valid = true
       for _, region in ipairs(regions) do
-        local memory_type = emu.memType[region[1]]
+        local memory_type = mem_type(region[1])
         if not memory_type or emu.getMemorySize(memory_type) < region[2] then
           valid = false
           break
@@ -505,7 +636,7 @@ local function on_input_polled()
         header[0x2C] = spc_state.sp or spc_state.SP or 0
         local chunks = {string.char(table.unpack(header))}
         local function append_memory(memory_name, length)
-          local memory_type = emu.memType[memory_name]
+          local memory_type = mem_type(memory_name)
           if not memory_type or emu.getMemorySize(memory_type) < length then return false end
           local bytes = {}
           for i = 0, length - 1 do
@@ -528,7 +659,7 @@ local function on_input_polled()
     elseif name == "WATCH_ADD" then
       local watch_id, memory_name, address_text, length_text, access =
         rest:match("^([%w_-]+)\t([%w_]+)\t(%d+)\t(%d+)\t([%w]+)$")
-      local memory_type = memory_name and emu.memType[memory_name]
+      local memory_type = memory_name and mem_type(memory_name)
       local address = tonumber(address_text)
       local length = tonumber(length_text)
       local callback_type = access and emu.callbackType[access]
@@ -543,8 +674,10 @@ local function on_input_polled()
           send_line("ERR\twatch range is outside the selected memory region")
         else
           local last_address = address + length - 1
+          local callback_cpu = default_cpu_type()
           local reference = emu.addMemoryCallback(function(hit_address, value)
-            local cpu_state = emu.getCpuState(emu.cpuType.snes)
+            local state_ok, cpu_state = pcall(emu.getCpuState, callback_cpu)
+            cpu_state = state_ok and cpu_state or nil
             local state = emu.getState()
             push_watch_event({
               watch_id = watch_id,
@@ -552,11 +685,11 @@ local function on_input_polled()
               address = hit_address,
               value = value,
               frame = state.frameCount,
-              pc = cpu_state.pc or cpu_state.PC,
-              bank = cpu_state.k or cpu_state.K,
-              cycle = cpu_state.cycleCount or cpu_state.CycleCount,
+              pc = cpu_state and (cpu_state.pc or cpu_state.PC) or nil,
+              bank = cpu_state and (cpu_state.k or cpu_state.K) or nil,
+              cycle = cpu_state and (cpu_state.cycleCount or cpu_state.CycleCount) or nil,
             })
-          end, callback_type, address, last_address, emu.cpuType.snes, memory_type)
+          end, callback_type, address, last_address, callback_cpu, memory_type)
           watches[watch_id] = {
             reference = reference,
             callback_type = callback_type,
@@ -564,6 +697,7 @@ local function on_input_polled()
             address = address,
             last_address = last_address,
             access = access,
+            cpu_type = callback_cpu,
           }
           watch_count = watch_count + 1
           send_json({
@@ -602,7 +736,7 @@ local function on_input_polled()
             watch.callback_type,
             watch.address,
             watch.last_address,
-            emu.cpuType.snes,
+            watch.cpu_type or default_cpu_type(),
             watch.memory_type
           )
           watches[id] = nil
@@ -615,18 +749,308 @@ local function on_input_polled()
         watch_events_dropped = 0
       end
       send_json({removed = removed, active_watches = watch_count})
+    elseif name == "BREAKPOINT_ADD" then
+      local id, memory_name, address_text, length_text, access, cpu_name =
+        rest:match("^([%w_-]+)\t([%w_]+)\t(%d+)\t(%d+)\t([%w]+)\t?([%w_]*)$")
+      local memory_type = memory_name and mem_type(memory_name)
+      local address = tonumber(address_text)
+      local length = tonumber(length_text)
+      local callback_type = access and emu.callbackType[access]
+      local ct = cpu_type(cpu_name)
+      if not id or not memory_type or not address or not length or
+          length < 1 or length > 4096 or not callback_type or not ct or breakpoints[id] then
+        send_line("ERR\tinvalid or duplicate breakpoint request")
+      elseif address + length > emu.getMemorySize(memory_type) then
+        send_line("ERR\tbreakpoint range is outside the selected memory region")
+      else
+        local last_address = address + length - 1
+        local ok, reference = pcall(emu.addMemoryCallback, function(hit_address, value)
+          local state_ok, state = pcall(emu.getCpuState, ct)
+          if not state_ok then state = nil end
+          local hit = {
+            breakpoint_id = id, access = access, address = hit_address,
+            value = value, memory_type = memory_name,
+            cpu_type = (cpu_name and cpu_name ~= "") and cpu_name or "snes",
+            frame = emu.getState().frameCount or 0,
+            pc = state and (state.pc or state.PC) or nil,
+            bank = state and (state.k or state.K) or nil,
+            cycle = state and (state.cycleCount or state.CycleCount) or nil,
+          }
+          breakpoint_events[#breakpoint_events + 1] = hit
+          if #breakpoint_events > 256 then table.remove(breakpoint_events, 1) end
+          -- Only report and interrupt an in-flight bounded operation. A passive
+          -- watch or an idle session must not be left paused by a breakpoint
+          -- hit, nor by an unbounded hit list.
+          if frame_advance_pending or trace_pending or pending_input then
+            if #breakpoint_hits < 256 then
+              breakpoint_hits[#breakpoint_hits + 1] = hit
+              if #breakpoint_hits == 1 then
+                emu.breakExecution()
+              end
+            else
+              breakpoint_hits_dropped = breakpoint_hits_dropped + 1
+            end
+          end
+        end, callback_type, address, last_address, ct, memory_type)
+        if not ok then
+          send_line("ERR\tcould not install breakpoint: " .. tostring(reference))
+        else
+          breakpoints[id] = {
+            reference = reference, callback_type = callback_type,
+            memory_type = memory_type, memory_name = memory_name,
+            address = address, last_address = last_address,
+            access = access, cpu_type = ct, cpu_name = cpu_name,
+          }
+          send_json({
+            breakpoint_id = id, memory_type = memory_name, address = address,
+            length = length, access = access, active = true,
+          })
+        end
+      end
+    elseif name == "BREAKPOINT_LIST" then
+      local active = {}
+      for id, breakpoint in pairs(breakpoints) do
+        active[#active + 1] = {
+          breakpoint_id = id, memory_type = breakpoint.memory_name,
+          address = breakpoint.address,
+          length = breakpoint.last_address - breakpoint.address + 1,
+          access = breakpoint.access, cpu_type = breakpoint.cpu_name or "snes",
+        }
+      end
+      table.sort(active, function(a, b) return a.breakpoint_id < b.breakpoint_id end)
+      send_json({breakpoints = active, events = breakpoint_events})
+    elseif name == "BREAKPOINT_CLEAR" then
+      local id = rest
+      local removed = 0
+      for breakpoint_id, breakpoint in pairs(breakpoints) do
+        if id == "*" or id == breakpoint_id then
+          emu.removeMemoryCallback(
+            breakpoint.reference, breakpoint.callback_type,
+            breakpoint.address, breakpoint.last_address,
+            breakpoint.cpu_type, breakpoint.memory_type
+          )
+          breakpoints[breakpoint_id] = nil
+          removed = removed + 1
+        end
+      end
+      if id == "*" then breakpoint_events = {} end
+      local remaining = 0
+      for _ in pairs(breakpoints) do remaining = remaining + 1 end
+      send_json({removed = removed, active_breakpoints = remaining})
+    elseif name == "TRACE_START" then
+      local cpu_name = rest
+      local ct = cpu_type(cpu_name)
+      if not ct then
+        send_line("ERR\tunknown CPU type")
+      else
+        local id = "t" .. tostring(next_trace_id)
+        next_trace_id = next_trace_id + 1
+        local cycles_ok, cycles = pcall(emu.getCpuCycleCount, ct)
+        active_traces[id] = {
+          trace_id = id, cpu_type = (cpu_name and cpu_name ~= "") and cpu_name or "snes",
+          start_frame = emu.getState().frameCount or 0,
+          start_master_clock = emu.getMasterClock(),
+          start_cpu_cycles = cycles_ok and cycles or nil,
+          active = true,
+        }
+        send_json(active_traces[id])
+      end
+    elseif name == "TRACE_STOP" then
+      local id = rest
+      local trace = active_traces[id]
+      if not trace then
+        send_line("ERR\tunknown trace id")
+      else
+        local ct = cpu_type(trace.cpu_type)
+        local cycles_ok, cycles = pcall(emu.getCpuCycleCount, ct)
+        local end_frame = emu.getState().frameCount or 0
+        trace.end_frame = end_frame
+        trace.end_master_clock = emu.getMasterClock()
+        trace.end_cpu_cycles = cycles_ok and cycles or nil
+        trace.elapsed_frames = end_frame - trace.start_frame
+        trace.elapsed_master_clocks = trace.end_master_clock - trace.start_master_clock
+        if trace.start_cpu_cycles and trace.end_cpu_cycles then
+          trace.elapsed_cpu_cycles = trace.end_cpu_cycles - trace.start_cpu_cycles
+        end
+        trace.active = false
+        active_traces[id] = nil
+        send_json(trace)
+      end
+    elseif name == "TRACE_LIST" then
+      local active = {}
+      for _, trace in pairs(active_traces) do active[#active + 1] = trace end
+      table.sort(active, function(a, b) return a.trace_id < b.trace_id end)
+      send_json({traces = active})
+    elseif name == "CDL_START" then
+      cdl_active = true
+      send_json({
+        active = true,
+        note = "Mesen records CDL data continuously; this marks the coverage window as active.",
+      })
+    elseif name == "CDL_STOP" then
+      cdl_active = false
+      send_json({active = false})
+    elseif name == "CDL_SIZE" then
+      local memory_name = rest
+      local memory_type = mem_type(memory_name)
+      if not memory_type then
+        send_line("ERR\tunknown memory type")
+      else
+        send_json({
+          memory_type = memory_name, size = emu.getMemorySize(memory_type),
+          active = cdl_active,
+        })
+      end
+    elseif name == "CDL_DUMP" then
+      local memory_name, offset_text, length_text = rest:match("^([%w_]+)\t(%d+)\t(%d+)$")
+      local memory_type = memory_name and mem_type(memory_name)
+      local offset = tonumber(offset_text)
+      local length = tonumber(length_text)
+      if not memory_type or not offset or not length or length < 1 or length > 4194304 then
+        send_line("ERR\tinvalid CDL dump request")
+      elseif offset + length > emu.getMemorySize(memory_type) then
+        send_line("ERR\tCDL dump is outside the selected memory region")
+      else
+        local data = emu.getCdlData(memory_type)
+        if type(data) ~= "table" then
+          send_line("ERR\tCDL data is unavailable")
+        else
+          local chunks = {}
+          for address = offset, offset + length - 1 do
+            chunks[#chunks + 1] = string.char((data[address] or 0) & 255)
+          end
+          send_binary(table.concat(chunks))
+        end
+      end
+    elseif name == "MEMORY_WRITE" then
+      local memory_name, address_text, bytes_text = rest:match("^([%w_]+)\t(%d+)\t([%d,]+)$")
+      local memory_type = memory_name and mem_type(memory_name)
+      local address = tonumber(address_text)
+      local values = {}
+      for value in string.gmatch(bytes_text or "", "[^,]+") do
+        values[#values + 1] = tonumber(value)
+      end
+      if not memory_type or not address or #values < 1 or #values > 4096 then
+        send_line("ERR\tinvalid memory write request")
+      elseif address + #values > emu.getMemorySize(memory_type) then
+        send_line("ERR\tmemory write is outside the selected memory region")
+      else
+        local ok, err = pcall(function()
+          for index, value in ipairs(values) do
+            if not value or value < 0 or value > 255 then error("invalid byte value") end
+            emu.write(address + index - 1, value, memory_type)
+          end
+        end)
+        if not ok then
+          send_line("ERR\tmemory write failed: " .. tostring(err))
+        else
+          send_json({memory_type = memory_name, address = address, length = #values, written = true})
+        end
+      end
+    elseif name == "CPU_STATE_SET" then
+      local cpu_name, assignments = rest:match("^([%w_]*)\t?(.*)$")
+      local ct = cpu_type(cpu_name)
+      local state = {}
+      for pair in string.gmatch(assignments or "", "[^,]+") do
+        local key, value = pair:match("^([%w_]+)=(.*)$")
+        if key then
+          local number = tonumber(value)
+          if value == "true" then state[key] = true
+          elseif value == "false" then state[key] = false
+          elseif number then state[key] = number
+          else state[key] = value end
+        end
+      end
+      if not ct or next(state) == nil then
+        send_line("ERR\tinvalid CPU state request")
+      else
+        local ok, err = pcall(emu.setCpuState, state, ct)
+        if not ok then
+          send_line("ERR\tCPU state update failed: " .. tostring(err))
+        else
+          send_json({cpu_type = (cpu_name and cpu_name ~= "") and cpu_name or "snes", updated = true})
+        end
+      end
+    elseif name == "CONSOLE_STATE" then
+      send_json(emu.getState())
+    elseif name == "ROM_INFO" then
+      send_json(emu.getRomInfo())
+    elseif name == "INPUT_SET" then
+      local port_text, subport_text, buttons = rest:match("^(%d+)\t(%d+)\t(.-)$")
+      local port = tonumber(port_text)
+      local subport = tonumber(subport_text)
+      if not port or not subport or port > 5 or subport > 7 then
+        send_line("ERR\tinvalid input port or subport")
+      else
+        local key = tostring(port) .. ":" .. tostring(subport)
+        if buttons == "" then
+          input_latches[key] = nil
+        else
+          input_latches[key] = {port = port, subport = subport, buttons = button_table(buttons)}
+        end
+        send_json({port = port, subport = subport, buttons = buttons, active = buttons ~= ""})
+      end
+    elseif name == "INPUT_GET" then
+      local port_text, subport_text = rest:match("^(%d+)\t(%d+)$")
+      local port = tonumber(port_text)
+      local subport = tonumber(subport_text)
+      if not port or not subport or port > 5 or subport > 7 then
+        send_line("ERR\tinvalid input port or subport")
+      else
+        local latch = input_latches[tostring(port) .. ":" .. tostring(subport)]
+        local ok, polled = pcall(emu.getInput, port, subport)
+        send_json({
+          port = port, subport = subport,
+          desired = latch and latch.buttons or {},
+          polled = ok and polled or nil,
+        })
+      end
     elseif name == "SCREENSHOT" then
       local png = emu.takeScreenshot()
       send_line("PNG\t" .. #png)
       send_bytes(png)
     elseif name == "QUIT" then
       set_buttons("")
+      bridge_stopping = true
       send_line("OK")
       emu.stop(0)
     else
       send_line("ERR\tunknown command")
     end
+end
+
+local function process_bridge_command(timeout)
+  peer:settimeout(timeout)
+  local chunk, err, partial = peer:receive("*l")
+  peer:settimeout(0)
+  if chunk then
+    pending = pending .. chunk .. "\n"
+  elseif partial and #partial > 0 then
+    pending = pending .. partial
+  elseif err == "closed" then
+    error("bridge connection closed")
   end
+  if pending:find("\n", 1, true) then
+    local command = pending:match("^(.-)\n")
+    pending = pending:sub(#command + 2)
+    local name, rest = command:match("^([^\t]+)\t?(.*)$")
+    handle_command(name, rest)
+    return true
+  end
+  return false
+end
+
+local function on_input_polled()
+  -- Persistent input latches are applied every poll; bounded controller_input
+  -- presses are reapplied by the release_after block below.
+  for _, latch in pairs(input_latches) do
+    if latch.subport == 0 then
+      emu.setInput(latch.buttons, latch.port)
+    else
+      emu.setInput(latch.buttons, latch.port, latch.subport)
+    end
+  end
+  process_bridge_command(0)
 
   if release_after > 0 then
     release_after = release_after - 1
@@ -639,13 +1063,21 @@ local function on_input_polled()
       end
     else
       -- setInput is only effective until the *next* inputPolled callback.
-      -- Reapply held buttons on every poll, not just when the RPC arrives.
-      emu.setInput(pressed, 0)
+      -- Reapply both bounded presses and any persistent latch for this port.
+      send_input(merged_active_input())
     end
   end
 end
 
 emu.addEventCallback(on_input_polled, emu.eventType.inputPolled)
+emu.addEventCallback(function()
+  -- Service bounded setup RPCs before the first frame executes. LuaSocket's
+  -- short receive timeout keeps this a deterministic command boundary rather
+  -- than a busy wait with wall-clock frame progression.
+  while initial_hold_active and not bridge_stopping do
+    process_bridge_command(0.05)
+  end
+end, emu.eventType.startFrame)
 emu.addEventCallback(function()
   if trace_pending then
     local sample = trace_pending
@@ -679,10 +1111,10 @@ emu.addEventCallback(function()
     local trace = trace_pending
     trace_pending = nil
     local state = emu.getState()
-    send_json({
+    send_json(with_breakpoints({
       frames_advanced = trace.frames, start_frame = trace.start_frame,
       frame = state.frameCount, samples = trace.samples,
-    })
+    }))
     wait_for_frame_ack()
     return
   end
@@ -709,11 +1141,11 @@ emu.addEventCallback(function()
     elseif requested.capture then
       send_raw_screen(requested.start_frame, requested.frames)
     else
-      send_json({
+      send_json(with_breakpoints({
         frames_advanced = requested.frames,
         start_frame = requested.start_frame,
         frame = state.frameCount,
-      })
+      }))
     end
     -- Keep the exact step boundary stable until the next request acknowledges.
     wait_for_frame_ack()
@@ -721,12 +1153,12 @@ emu.addEventCallback(function()
     local completed = input_completion
     input_completion = nil
     local state = emu.getState()
-    send_json({
+    send_json(with_breakpoints({
       frames_held = completed.frames,
       start_frame = completed.start_frame,
       released = true,
       frame = state.frameCount,
-    })
+    }))
     wait_for_frame_ack()
   end
 end, emu.eventType.codeBreak)
