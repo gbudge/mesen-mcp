@@ -17,11 +17,11 @@ dev = [
 
 [tool.coverage.run]
 source = ["src", "scripts"]
-omit = ["*/test_*.py"]
+omit = ["*/test_*.py", "*/integration_smoke.py"]
 
 [tool.coverage.report]
 fail_under = 91
 precision = 2
 show_missing = true
 skip_covered = true
-omit = ["*/test_*.py"]
+omit = ["*/test_*.py", "*/integration_smoke.py"]

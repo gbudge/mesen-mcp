@@ -4,3 +4,21 @@
 .ruff_cache/
 /mesen/
 /.venv/
+
+# User-supplied ROMs and local evidence are never repository material.
+/tests/fixtures/roms/
+/state/
+/captures/
+*.sfc
+*.smc
+*.nes
+*.fds
+*.pce
+*.sgx
+*.cue
+*.gba
+*.zip
+*.spc
+*.brr
+*.sav
+*.srm
