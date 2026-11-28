@@ -185,6 +185,83 @@ The prompt-side guides in `skills/mesen-emulator`, `skills/mesen-debug`, and
 helper at `skills/mesen-emulator/scripts/mesen_client.py` starts the server,
 performs the MCP handshake, and calls tools over stdio.
 
+## Dependencies
+
+### MCP server runtime
+
+- Python 3.11+ and its standard library only. The server has no third-party
+  Python runtime dependencies; `uv` and the locked dev tools are needed only
+  for development, tests, audits, and quality checks.
+- A compatible MesenCE binary, validated against 2.2.1, that supports
+  `--testRunner` and LuaSocket (`socket.core`). `make setup` downloads the
+  official published release into `mesen/`; set `MESEN_BIN` to use another
+  build. The build must be able to load `src/bridge.lua` and open a loopback
+  TCP socket from inside the emulator process.
+- A writable state directory. It defaults to
+  `~/.local/state/craft-anything-mesen`; set `MESEN_STATE_DIR` to a writable
+  path in a container. It holds per-session Mesen homes and settings,
+  extracted ZIP ROMs, `exports/*.p6`, `cdl-exports/*.json`, and capture
+  evidence.
+- ROMs and optional firmware supplied by the user through `MESEN_ROM_ROOTS`
+  and, for PC Engine CD, `MESEN_FIRMWARE_ROOTS` / `MESEN_PCECD_FIRMWARE`.
+  These are private inputs, not repository dependencies.
+- No external network is needed at runtime. The only socket is a private
+  loopback connection between this server and its own Mesen child. HTTPS to
+  GitHub is needed only when `make setup` downloads a MesenCE release.
+- `MESEN_ALLOW_WRITES=1` is required only if `memory_write` or
+  `cpu_state_set` will be used.
+
+### Headless emulator operations
+
+- Headless execution uses Mesen's `--testRunner` script mode. Each session
+  launches `<Mesen> --testRunner --timeout=86400 <bridge.lua> <rom>` with
+  stdin, stdout, and stderr redirected to `/dev/null`; emulator output never
+  enters MCP stdout. The server does not start or attach to any other Mesen
+  instance.
+- `src/bridge.lua` runs inside that Mesen process and connects to a private
+  random loopback port supplied through `MESEN_MCP_PORT`. `XDG_CONFIG_HOME`
+  points at a session-private config folder with Lua I/O and network access
+  enabled; normal Mesen settings are not modified.
+- Deterministic frame stepping, pause/resume, and save-state holds use POSIX
+  process signals (`SIGSTOP` / `SIGCONT`) on the owned child. These controls
+  require Linux/POSIX; platforms without those signals cannot use them.
+- Screenshot and raw-frame tools (`screen_capture`, `raw_screen`,
+  `frame_export`, and `frame_advance(capture_raw=true, ...)`) read Mesen's
+  rendered console buffer through `emu.getScreenBuffer()` /
+  `emu.takeScreenshot()`. This is offscreen rendering inside the `--testRunner`
+  process, not a browser and not a visible window, but Mesen's video backend
+  may still want a display driver. The server does **not** launch Xvfb, set
+  `DISPLAY`, or choose an SDL video driver. In a minimal Debian/Ubuntu
+  container, the tested headless setup supplies Xvfb with `xauth`; see the
+  package list below. The wrapper itself never attaches to a display or to
+  another emulator process.
+- There is no browser or web UI in this server: Playwright, Chromium, and an
+  HTTP server are not dependencies. `make ui-test` reports N/A for the same
+  reason.
+- The checked Linux MesenCE release is a self-contained single-file executable
+  (`ldd` shows only `libc`, `libm`, and `libz`), but runtime testing in a
+  minimal Debian/Ubuntu container requires additional packages for headless
+  capture:
+
+  ```sh
+  apt-get update && apt-get install -y \
+    libgcc-s1 libx11-6 libsdl2-2.0-0 xvfb xauth
+  ```
+
+  `xvfb` and `xauth` provide the display backend; the other three are native
+  runtime libraries loaded by Mesen/SDL. Custom or framework-dependent Mesen
+  builds may add further requirements; supply those with `MESEN_BIN`. The
+  bridge still requires LuaSocket support inside Mesen.
+
+### Development and verification dependencies
+
+- [uv](https://docs.astral.sh/uv/) with the locked `pyproject.toml` /
+  `uv.lock` dev group: Ruff, mypy, Bandit, pip-audit, and coverage. CI runs
+  `make test quality`.
+- Mock-backed tests need no ROM. The opt-in real-emulator smoke test needs a
+  user-supplied ROM, an executable Mesen binary, and the same
+  allowlist/headless environment described above.
+
 ## Requirements
 
 - Python 3.11+, [uv](https://docs.astral.sh/uv/) for locked developer tools, and
@@ -217,8 +294,9 @@ under `mesen/`. The server uses `mesen/Mesen` on Linux,
 `mesen/Mesen.app/Contents/MacOS/Mesen` on macOS, or `mesen/Mesen.exe` on Windows
 relative to its own source directory. Set `MESEN_BIN` to use a different build.
 `make clean` removes generated Python bytecode and coverage data but preserves
-`mesen/`; `make reset` runs `clean` then `setup`. MesenCE Linux/macOS releases
-also require SDL2.
+`mesen/`; `make reset` runs `clean` then `setup`. The published Linux binary
+used here is self-contained; custom Mesen builds may have additional native or
+.NET runtime requirements.
 
 ## Configure Craft Anything
 
