@@ -1,0 +1,21 @@
+services:
+  mesen-mcp:
+    build: .
+    image: mesen-mcp:local
+    stdin_open: true
+    tty: false
+    environment:
+      MESEN_STATE_DIR: /state
+      MESEN_ROM_ROOTS: /roms
+      MESEN_BIN: /opt/mesen/Mesen
+      # Set explicitly only when deliberately enabling emulator state writes.
+      MESEN_ALLOW_WRITES: "0"
+    volumes:
+      # Deliberate exception to Traefik routing: this is a stdio MCP worker,
+      # not an HTTP service. It publishes no host port and needs no edge route.
+      - ./mesen:/opt/mesen:ro
+      - ./roms:/roms:ro
+      - mesen-state:/state
+
+volumes:
+  mesen-state:

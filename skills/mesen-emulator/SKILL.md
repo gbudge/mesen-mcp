@@ -7,7 +7,7 @@ description: Load and control headless MesenCE sessions for SNES, NES, PC Engine
 
 Use the local tool names below (an MCP host may add a `mesen_` prefix). Every tool accepts an optional `session`; omit it for the default active session or pass the same string to all calls for a named session.
 
-The helper at `skills/mesen-emulator/scripts/mesen_client.py` starts `src/server.py` over stdio and returns `structuredContent` from each tool call. Set `MESEN_MCP_REPO` when launching it from outside this repo.
+The helper at `skills/mesen-emulator/scripts/mesen_client.py` starts `src/server.py` over stdio and returns `structuredContent` from each tool call. Set `MESEN_MCP_REPO` when launching it from outside this repo. It is dependency-free; `Mesen.list_tools()` enumerates the merged 82-tool registry (39 legacy + 43 reverse-engineering tools), while `capabilities_get` reports which CPUs, mappings, and features backends actually advertise. Never infer support from the tool names alone.
 
 ## Start, identify, and stop
 
@@ -80,6 +80,34 @@ with Mesen() as m:
 `memory_read` is limited to 256 bytes; `memory_dump` to 1 MiB per call (repeat with adjusted addresses for larger regions). Named memory types include `snesMemory`, `snesWorkRam`, `snesSaveRam`, `snesPrgRom`, `snesVideoRam`, `snesSpriteRam`, `snesCgRam`, `snesRegister`, `spcRam`, `spcRom`, and DSP regions.
 
 `memory_write` and `cpu_state_set` modify emulator state and are rejected unless the server was started with `MESEN_ALLOW_WRITES=1`. Keep them out of normal inspection flows.
+
+## Reverse-engineering surface
+
+Discovery comes first: the tool list shows what can be called, and
+`capabilities_get` says what is actually supported. The current analysis
+backends advertise SNES and SPC only; NES, PC Engine, and GBA sessions are still
+valid for the legacy emulator tools but have no RE analysis backend.
+
+```python
+with Mesen() as m:
+    s = "run1"
+    m.tool("session_start", session=s, rom_path=rom_path)
+    names = {tool["name"] for tool in m.list_tools()}
+    print("capabilities_get" in names, len(names))
+
+    caps = m.tool("capabilities_get", session=s)["data"]
+    print(caps["features"], caps["unsupported_features"])
+    print(caps["trace_capabilities"])
+
+    project = m.tool("analysis_create", session=s, name="run1-analysis")["data"]
+    print(project["id"])
+```
+
+`analysis_create` binds a project to the session's ROM, or to an allowlisted
+absolute `rom_path` for offline work. Exports and the analysis database stay in
+the server-owned state directory. See `skills/mesen-debug/SKILL.md` for
+instruction traces and jobs, and `skills/mesen-codedata/SKILL.md` for CDL-derived
+coverage rules.
 
 ## Capture
 

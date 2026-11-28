@@ -8,7 +8,26 @@ local peer = assert(socket.tcp())
 peer:settimeout(5)
 assert(peer:connect("127.0.0.1", port))
 peer:settimeout(0)
-peer:send("READY\n")
+
+-- A12-01: the Python owner and the Lua endpoint agree on a private token before
+-- any command is accepted.  The token is supplied only through this child's
+-- environment and is sent in READY, so the owner can reject an unrelated first
+-- peer without ever disclosing the token on the socket.  It is never logged.
+local bridge_token = os.getenv("MESEN_MCP_TOKEN")
+if not bridge_token or bridge_token == "" then
+  peer:send("READY\n")
+else
+  peer:send("READY\t" .. bridge_token .. "\n")
+end
+local authenticated = false
+local bridge_stopping = false
+local allow_writes = os.getenv("MESEN_ALLOW_WRITES") == "1"
+local MAX_ACTIVE_TRACES = 8
+local MAX_INSTR_TRACES = 8
+local MAX_SAVESTATES = 8
+local SAVESTATE_MAX_BYTES = 4 * 1024 * 1024
+local SAVESTATE_TOTAL_BUDGET = 16 * 1024 * 1024
+local saved_state_bytes = 0
 
 local pending = ""
 local pressed = {}
@@ -39,7 +58,6 @@ local cdl_active = false
 -- Optional pre-first-frame boundary. Setup RPCs are serviced from startFrame
 -- while this is active; an explicit resume or execution request releases it.
 local initial_hold_active = os.getenv("MESEN_MCP_HOLD_START") == "1"
-local bridge_stopping = false
 local json_encode
 local take_breakpoint_json
 
@@ -59,6 +77,20 @@ local function mem_type(name)
     if value ~= nil then return value end
   end
   return nil
+end
+
+-- Reads prefer debugger-safe aliases, but callbacks must observe the live
+-- memory region; a *Debug view does not reliably report CPU writes.
+local function callback_mem_type(name)
+  local value = emu.memType[name]
+  if value ~= nil then return value end
+  for _, candidate in ipairs(memory_aliases[name] or {}) do
+    if not candidate:match("Debug$") then
+      value = emu.memType[candidate]
+      if value ~= nil then return value end
+    end
+  end
+  return mem_type(name)
 end
 
 local function default_cpu_type()
@@ -111,6 +143,31 @@ local function send_binary(bytes)
   send_line("BIN\t" .. #bytes)
   send_bytes(bytes)
 end
+
+local function reject_auth()
+  if bridge_stopping then return end
+  bridge_stopping = true
+  send_line("ERR\tbridge authentication failed")
+  peer:close()
+  error("bridge authentication failed")
+end
+
+local function confirm_authentication(line)
+  -- A second response or an unexpected reply is never a command.  The token was
+  -- already presented in READY and is never accepted as a command payload.
+  if authenticated or not bridge_token or bridge_token == "" or line ~= "AUTH_OK" then
+    reject_auth()
+  end
+  authenticated = true
+end
+
+-- Handshake: READY carried the token.  The owner acknowledges it before any
+-- dispatcher or event callback may act.
+peer:settimeout(15)
+local auth_line = peer:receive("*l")
+peer:settimeout(0)
+if not auth_line then reject_auth() end
+confirm_authentication(auth_line)
 
 local function send_raw_screen(start_frame, frames_advanced)
   local size = emu.getScreenSize()
@@ -364,7 +421,196 @@ local function set_buttons(names, port, subport)
   pressed = next_pressed
 end
 
+-- Instruction-level tracing is a separate, bounded facility.  It uses
+-- emu.step(1, emu.stepType.step, cpuType) for execution and never derives an
+-- instruction from frame stepping or PC sampling.
+local instr_traces = {}
+local instr_step_pending = nil
+
+local function instr_step_in_flight()
+  return instr_step_pending ~= nil
+end
+
+local function instr_cpu_type(name)
+  if name == "snes" and emu.cpuType.snes ~= nil then return emu.cpuType.snes, "snes" end
+  if name == "spc" and emu.cpuType.spc ~= nil then return emu.cpuType.spc, "spc" end
+  return nil
+end
+
+-- MesenCE 2.2.1 exposes Debug memory enums, but getMemorySize()/read() only
+-- accept the ordinary bus regions.  Translate Debug names and verify that the
+-- selected region is actually usable before an instruction trace can start.
+local instr_memory_aliases = {snesDebug = "snesMemory", spcDebug = "spcMemory"}
+
+local function instr_supported_memory(name)
+  local value = emu.memType and emu.memType[name]
+  if value == nil then return nil end
+  local ok, size = pcall(emu.getMemorySize, value)
+  if ok and type(size) == "number" and size > 0 then return value, name end
+  return nil
+end
+
+local function instr_memory_type(cpu_name, requested)
+  local candidates = {}
+  if requested and requested ~= "" then
+    candidates[#candidates + 1] = requested
+    local alias = instr_memory_aliases[requested]
+    if alias then candidates[#candidates + 1] = alias end
+  end
+  if cpu_name == "snes" then
+    candidates[#candidates + 1] = "snesMemory"
+  else
+    candidates[#candidates + 1] = "spcMemory"
+    candidates[#candidates + 1] = "spcRam"
+  end
+  for _, name in ipairs(candidates) do
+    local value, resolved = instr_supported_memory(name)
+    if value then return value, resolved end
+  end
+  return nil
+end
+
+local function instr_callback_memory_type(cpu_name)
+  local names = cpu_name == "snes" and {"snesMemory"} or {"spcMemory", "spcRam"}
+  for _, name in ipairs(names) do
+    local value, resolved = instr_supported_memory(name)
+    if value then return value, resolved end
+  end
+  return nil
+end
+
+local function instr_capabilities()
+  return {
+    instruction_step = emu.step ~= nil and emu.stepType ~= nil and emu.stepType.step ~= nil,
+    cpu_state = emu.getCpuState ~= nil,
+    cycle_count = emu.getCpuCycleCount ~= nil,
+    master_clock = emu.getMasterClock ~= nil,
+    memory_callback = emu.addMemoryCallback ~= nil and emu.removeMemoryCallback ~= nil
+      and emu.callbackType ~= nil and emu.callbackType.read ~= nil
+      and emu.callbackType.write ~= nil,
+    memory_read = emu.read ~= nil and emu.getMemorySize ~= nil,
+  }
+end
+
+local function instr_snapshot(ct)
+  local state_ok, state = pcall(emu.getCpuState, ct)
+  local cycles_ok, cycles = pcall(emu.getCpuCycleCount, ct)
+  local clock_ok, clock = pcall(emu.getMasterClock)
+  local state_info = emu.getState() or {}
+  return {
+    state = state_ok and type(state) == "table" and state or nil,
+    cycles = cycles_ok and type(cycles) == "number" and cycles or nil,
+    master_clock = clock_ok and type(clock) == "number" and clock or nil,
+    frame = tonumber(state_info.frameCount) or 0,
+  }
+end
+
+local function instr_pc(state)
+  if type(state) ~= "table" then return nil end
+  for _, key in ipairs({"pc", "PC", "P"}) do
+    if type(state[key]) == "number" then return state[key] end
+  end
+  return nil
+end
+
+local function instr_read_bytes(pc, memory_type, max_bytes)
+  local size_ok, size = pcall(emu.getMemorySize, memory_type)
+  if not size_ok or not size or pc < 0 or pc >= size then
+    return nil, "PC outside selected memory region"
+  end
+  local count = math.min(max_bytes, size - pc)
+  local values = {}
+  for index = 0, count - 1 do
+    local ok, value = pcall(emu.read, pc + index, memory_type, false)
+    if not ok or type(value) ~= "number" then
+      return nil, "emu.read failed at PC offset " .. tostring(index)
+    end
+    values[#values + 1] = value & 255
+  end
+  return values, count < max_bytes
+end
+
+local function instr_access_handler(trace, access)
+  return function(address, value)
+    local bucket = trace.pending_accesses
+    if not trace.active or not bucket then return end
+    local list = bucket[access]
+    if not list then return end
+    if #list >= trace.max_accesses then
+      trace.dropped_accesses = trace.dropped_accesses + 1
+      return
+    end
+    list[#list + 1] = {
+      address = address, value = value, memory_type = trace.callback_memory_name,
+      attribution = "unattributed", evidence_kind = "emulator_metadata",
+      window = "single_instruction_step",
+    }
+  end
+end
+
+local function instr_remove_callbacks(trace)
+  for _, callback in ipairs(trace.callbacks or {}) do
+    pcall(emu.removeMemoryCallback, callback.reference, callback.callback_type,
+      callback.start, callback.last, callback.cpu_type, callback.memory_type)
+  end
+  trace.callbacks = {}
+end
+
+local function instr_summary(trace)
+  return {
+    trace_id = trace.trace_id, cpu = trace.cpu_name, memory_type = trace.memory_name,
+    memory_region_for_bytes = trace.memory_name,
+    active = trace.active, event_count = #trace.events, capacity = trace.capacity,
+    sequence = trace.sequence, dropped_events = trace.dropped_events,
+    dropped_accesses = trace.dropped_accesses, max_accesses = trace.max_accesses,
+    max_bytes = trace.max_bytes, start_frame = trace.start_frame,
+    backend = trace.backend, limitations = trace.limitations,
+  }
+end
+
+local function finish_instr_step()
+  local pending = instr_step_pending
+  if not pending then return false end
+  instr_step_pending = nil
+  local trace = instr_traces[pending.trace_id]
+  if not trace then return false end
+  local post = instr_snapshot(pending.ct)
+  trace.sequence = trace.sequence + 1
+  local overflowed = false
+  if #trace.events >= trace.capacity then
+    table.remove(trace.events, 1)
+    trace.dropped_events = trace.dropped_events + 1
+    overflowed = true
+  end
+  local event = {
+    sequence = trace.sequence, cpu = trace.cpu_name, address = pending.pc,
+    bytes = pending.bytes, bytes_truncated = pending.bytes_truncated,
+    before_state = pending.pre.state, before_cycles = pending.pre.cycles,
+    before_frame = pending.pre.frame, before_master_clock = pending.pre.master_clock,
+    after_state = post.state, after_cycles = post.cycles,
+    after_frame = post.frame, after_master_clock = post.master_clock,
+    frame = post.frame, cycle_before = pending.pre.cycles, cycle_after = post.cycles,
+    master_clock = post.master_clock,
+    reads = pending.pending_accesses.read, writes = pending.pending_accesses.write,
+    dropped_accesses = trace.dropped_accesses - pending.dropped_accesses_start,
+    step_boundary = pending.boundary, limitations = trace.limitations,
+  }
+  trace.events[#trace.events + 1] = event
+  trace.pending_accesses = nil
+  send_json({
+    schema = "InstrTraceStep", trace_id = trace.trace_id,
+    event = event, event_count = #trace.events,
+    dropped_events = trace.dropped_events, capacity = trace.capacity,
+    active = trace.active,
+    truncated = pending.bytes_truncated or overflowed or event.dropped_accesses > 0,
+  })
+  return true
+end
+
 local function handle_command(name, rest)
+  if not authenticated then
+    reject_auth()
+  end
   if name == "INPUT" then
       local frames, buttons, port_text, subport_text =
         rest:match("^(%d+)\t([^\t]+)\t?(%d*)\t?(%d*)$")
@@ -428,8 +674,14 @@ local function handle_command(name, rest)
       end
     elseif name == "SAVESTATE_CREATE" then
       local state_id = rest
+      local state_count = 0
+      for _ in pairs(saved_states) do state_count = state_count + 1 end
       if not state_id:match("^s%d+$") or saved_states[state_id] then
         send_line("ERR\tinvalid or duplicate save-state id")
+      elseif state_count >= MAX_SAVESTATES then
+        send_line("ERR\tat most 8 savestates may be active")
+      elseif saved_state_bytes >= SAVESTATE_TOTAL_BUDGET then
+        send_line("ERR\tsavestate byte budget exhausted")
       else
         next_state_callback = {kind = "save", state_id = state_id}
         next_state_callback.reference = emu.addMemoryCallback(function()
@@ -439,7 +691,13 @@ local function handle_command(name, rest)
             default_cpu_type(), mem_type(default_memory_name()))
           local ok, state = pcall(emu.createSavestate)
           if ok and type(state) == "string" then
+            if #state > SAVESTATE_MAX_BYTES or
+                saved_state_bytes + #state > SAVESTATE_TOTAL_BUDGET then
+              send_line("ERR\tsavestate exceeds the bounded byte budget")
+              return
+            end
             saved_states[request.state_id] = state
+            saved_state_bytes = saved_state_bytes + #state
             local emu_state = emu.getState()
             local header = {}
             for i = 1, math.min(16, #state) do
@@ -526,6 +784,7 @@ local function handle_command(name, rest)
       local ok, err = pcall(emu.reset)
       if ok then
         saved_states = {}
+        saved_state_bytes = 0
         send_json({reset = true, frame = emu.getState().frameCount})
       else
         send_line("ERR\treset failed: " .. tostring(err))
@@ -659,7 +918,7 @@ local function handle_command(name, rest)
     elseif name == "WATCH_ADD" then
       local watch_id, memory_name, address_text, length_text, access =
         rest:match("^([%w_-]+)\t([%w_]+)\t(%d+)\t(%d+)\t([%w]+)$")
-      local memory_type = memory_name and mem_type(memory_name)
+      local memory_type = memory_name and callback_mem_type(memory_name)
       local address = tonumber(address_text)
       local length = tonumber(length_text)
       local callback_type = access and emu.callbackType[access]
@@ -840,8 +1099,12 @@ local function handle_command(name, rest)
     elseif name == "TRACE_START" then
       local cpu_name = rest
       local ct = cpu_type(cpu_name)
+      local trace_count = 0
+      for _ in pairs(active_traces) do trace_count = trace_count + 1 end
       if not ct then
         send_line("ERR\tunknown CPU type")
+      elseif trace_count >= MAX_ACTIVE_TRACES then
+        send_line("ERR\tat most 8 active traces may be active")
       else
         local id = "t" .. tostring(next_trace_id)
         next_trace_id = next_trace_id + 1
@@ -881,6 +1144,167 @@ local function handle_command(name, rest)
       for _, trace in pairs(active_traces) do active[#active + 1] = trace end
       table.sort(active, function(a, b) return a.trace_id < b.trace_id end)
       send_json({traces = active})
+    elseif name == "INSTR_TRACE_START" then
+      local id, cpu_name, memory_name, capacity_text, accesses_text, bytes_text =
+        rest:match("^([%w_-]+)\t([%w_]+)\t([%w_]*)\t(%d+)\t(%d+)\t(%d+)$")
+      local capacity = tonumber(capacity_text)
+      local max_accesses = tonumber(accesses_text)
+      local max_bytes = tonumber(bytes_text)
+      local ct, resolved_cpu
+      if id then ct, resolved_cpu = instr_cpu_type(cpu_name) end
+      local trace_count = 0
+      for _ in pairs(instr_traces) do trace_count = trace_count + 1 end
+      local caps = instr_capabilities()
+      if not id or not ct then
+        send_line("ERR\tunsupported_cpu: instruction tracing supports snes and spc only")
+      elseif instr_traces[id] or trace_count >= MAX_INSTR_TRACES then
+        send_line("ERR\tat most 8 instruction traces may be active; use a distinct trace id")
+      elseif not capacity or capacity < 1 or capacity > 1024 or
+          not max_accesses or max_accesses < 0 or max_accesses > 64 or
+          not max_bytes or max_bytes < 1 or max_bytes > 8 then
+        send_line("ERR\tinvalid instruction trace bounds")
+      elseif not caps.instruction_step then
+        send_line("ERR\tunsupported_emulator_capability: emu.step(stepType.step) is unavailable")
+      elseif not caps.cpu_state or not caps.memory_read then
+        send_line("ERR\tunsupported_emulator_capability: CPU state or memory read is unavailable")
+      else
+        local memory_type, resolved_memory = instr_memory_type(resolved_cpu, memory_name)
+        if not memory_type then
+          send_line("ERR\tunsupported_emulator_capability: selected instruction memory region is unavailable")
+        else
+          local limitations = {
+            "opcode bytes are emulator memory reads at the pre-step PC, not a static decode",
+            "memory callback accesses are unattributed emulator metadata within one step window",
+          }
+          local trace = {
+            trace_id = id, cpu_type = ct, cpu_name = resolved_cpu,
+            memory_type = memory_type, memory_name = resolved_memory,
+            capacity = capacity, max_accesses = max_accesses, max_bytes = max_bytes,
+            events = {}, sequence = 0, dropped_events = 0, dropped_accesses = 0,
+            active = true, start_frame = emu.getState().frameCount or 0,
+            backend = caps, limitations = limitations, pending_accesses = nil,
+            callbacks = {},
+          }
+          instr_traces[id] = trace
+          local callback_memory, callback_name = instr_callback_memory_type(resolved_cpu)
+          if caps.memory_callback and callback_memory then
+            local size = emu.getMemorySize(callback_memory) or 0
+            local last = math.max(0, size - 1)
+            trace.callback_memory_name = callback_name
+            for _, access in ipairs({"read", "write"}) do
+              local callback_type = emu.callbackType[access]
+              local ok, reference = pcall(emu.addMemoryCallback,
+                instr_access_handler(trace, access), callback_type, 0, last, ct, callback_memory)
+              if ok and reference then
+                trace.callbacks[#trace.callbacks + 1] = {
+                  reference = reference, callback_type = callback_type,
+                  start = 0, last = last, cpu_type = ct, memory_type = callback_memory,
+                }
+              else
+                trace.backend.memory_callback = false
+                limitations[#limitations + 1] =
+                  "memory callback registration for " .. access .. " failed: " .. tostring(reference)
+              end
+            end
+          else
+            limitations[#limitations + 1] =
+              "memory callbacks are unavailable; reads and writes are empty"
+          end
+          send_json(instr_summary(trace))
+        end
+      end
+    elseif name == "INSTR_TRACE_STEP" then
+      local id = rest
+      local trace = instr_traces[id]
+      if not trace then
+        send_line("ERR\tunknown instruction trace id")
+      elseif not trace.active then
+        send_line("ERR\tinstruction trace is stopped")
+      elseif instr_step_in_flight() then
+        send_line("ERR\tan instruction step is already in flight")
+      else
+        -- Stepping is an execution request: release a pre-first-frame hold so
+        -- the one-instruction break can actually be reached.
+        release_initial_hold()
+        local ct = trace.cpu_type
+        local pre = instr_snapshot(ct)
+        local pc = instr_pc(pre.state)
+        if not pc then
+          send_line("ERR\tambiguous_processor_state: PC is unavailable from emu.getCpuState")
+        else
+          local bytes, truncated = instr_read_bytes(pc, trace.memory_type, trace.max_bytes)
+          if not bytes then
+            send_line("ERR\t" .. tostring(truncated))
+          else
+            trace.pending_accesses = {read = {}, write = {}}
+            instr_step_pending = {
+              trace_id = id, ct = ct, cpu_name = trace.cpu_name, pc = pc,
+              bytes = bytes, bytes_truncated = truncated, pre = pre,
+              pending_accesses = trace.pending_accesses,
+              dropped_accesses_start = trace.dropped_accesses,
+              boundary = "return",
+            }
+            local ok, err = pcall(emu.step, 1, emu.stepType.step, ct)
+            if not ok then
+              trace.pending_accesses = nil
+              instr_step_pending = nil
+              send_line("ERR\tinstruction step failed: " .. tostring(err))
+            end
+            -- emu.step arms a break; the codeBreak callback owns the single
+            -- response so pre/post state really surround one executed step.
+          end
+        end
+      end
+    elseif name == "INSTR_TRACE_STOP" then
+      local id = rest
+      local trace = instr_traces[id]
+      if not trace then
+        send_line("ERR\tunknown instruction trace id")
+      else
+        trace.active = false
+        instr_remove_callbacks(trace)
+        local summary = instr_summary(trace)
+        instr_traces[id] = nil
+        summary.stopped = true
+        send_json(summary)
+      end
+    elseif name == "INSTR_TRACE_STATUS" then
+      local id = rest
+      local summaries = {}
+      if id == "*" or id == "" then
+        for _, trace in pairs(instr_traces) do summaries[#summaries + 1] = instr_summary(trace) end
+        table.sort(summaries, function(a, b) return a.trace_id < b.trace_id end)
+        send_json({schema = "InstrTraceStatus", traces = summaries})
+      else
+        local trace = instr_traces[id]
+        if not trace then
+          send_line("ERR\tunknown instruction trace id")
+        else
+          local summary = instr_summary(trace)
+          send_json({schema = "InstrTraceStatus", trace = summary, traces = {summary}})
+        end
+      end
+    elseif name == "INSTR_TRACE_READ" then
+      local id, offset_text, limit_text =
+        rest:match("^([%w_-]+)\t(%d+)\t(%d+)$")
+      local offset = tonumber(offset_text)
+      local limit = tonumber(limit_text)
+      local trace = id and instr_traces[id]
+      if not trace then
+        send_line("ERR\tunknown instruction trace id")
+      elseif not offset or not limit or offset < 0 or limit < 1 or limit > 256 then
+        send_line("ERR\tinvalid instruction trace read window")
+      else
+        local events = {}
+        for index = offset + 1, math.min(#trace.events, offset + limit) do
+          events[#events + 1] = trace.events[index]
+        end
+        send_json({
+          schema = "InstrTraceRead", trace_id = id, events = events,
+          offset = offset, limit = limit, total = #trace.events,
+          dropped_events = trace.dropped_events, active = trace.active,
+        })
+      end
     elseif name == "CDL_START" then
       cdl_active = true
       send_json({
@@ -923,52 +1347,60 @@ local function handle_command(name, rest)
         end
       end
     elseif name == "MEMORY_WRITE" then
-      local memory_name, address_text, bytes_text = rest:match("^([%w_]+)\t(%d+)\t([%d,]+)$")
-      local memory_type = memory_name and mem_type(memory_name)
-      local address = tonumber(address_text)
-      local values = {}
-      for value in string.gmatch(bytes_text or "", "[^,]+") do
-        values[#values + 1] = tonumber(value)
-      end
-      if not memory_type or not address or #values < 1 or #values > 4096 then
-        send_line("ERR\tinvalid memory write request")
-      elseif address + #values > emu.getMemorySize(memory_type) then
-        send_line("ERR\tmemory write is outside the selected memory region")
+      if not allow_writes then
+        send_line("ERR\twrites are disabled by MESEN_ALLOW_WRITES")
       else
-        local ok, err = pcall(function()
-          for index, value in ipairs(values) do
-            if not value or value < 0 or value > 255 then error("invalid byte value") end
-            emu.write(address + index - 1, value, memory_type)
-          end
-        end)
-        if not ok then
-          send_line("ERR\tmemory write failed: " .. tostring(err))
+        local memory_name, address_text, bytes_text = rest:match("^([%w_]+)\t(%d+)\t([%d,]+)$")
+        local memory_type = memory_name and mem_type(memory_name)
+        local address = tonumber(address_text)
+        local values = {}
+        for value in string.gmatch(bytes_text or "", "[^,]+") do
+          values[#values + 1] = tonumber(value)
+        end
+        if not memory_type or not address or #values < 1 or #values > 4096 then
+          send_line("ERR\tinvalid memory write request")
+        elseif address + #values > emu.getMemorySize(memory_type) then
+          send_line("ERR\tmemory write is outside the selected memory region")
         else
-          send_json({memory_type = memory_name, address = address, length = #values, written = true})
+          local ok, err = pcall(function()
+            for index, value in ipairs(values) do
+              if not value or value < 0 or value > 255 then error("invalid byte value") end
+              emu.write(address + index - 1, value, memory_type)
+            end
+          end)
+          if not ok then
+            send_line("ERR\tmemory write failed: " .. tostring(err))
+          else
+            send_json({memory_type = memory_name, address = address, length = #values, written = true})
+          end
         end
       end
     elseif name == "CPU_STATE_SET" then
-      local cpu_name, assignments = rest:match("^([%w_]*)\t?(.*)$")
-      local ct = cpu_type(cpu_name)
-      local state = {}
-      for pair in string.gmatch(assignments or "", "[^,]+") do
-        local key, value = pair:match("^([%w_]+)=(.*)$")
-        if key then
-          local number = tonumber(value)
-          if value == "true" then state[key] = true
-          elseif value == "false" then state[key] = false
-          elseif number then state[key] = number
-          else state[key] = value end
-        end
-      end
-      if not ct or next(state) == nil then
-        send_line("ERR\tinvalid CPU state request")
+      if not allow_writes then
+        send_line("ERR\twrites are disabled by MESEN_ALLOW_WRITES")
       else
-        local ok, err = pcall(emu.setCpuState, state, ct)
-        if not ok then
-          send_line("ERR\tCPU state update failed: " .. tostring(err))
+        local cpu_name, assignments = rest:match("^([%w_]*)\t?(.*)$")
+        local ct = cpu_type(cpu_name)
+        local state = {}
+        for pair in string.gmatch(assignments or "", "[^,]+") do
+          local key, value = pair:match("^([%w_]+)=(.*)$")
+          if key then
+            local number = tonumber(value)
+            if value == "true" then state[key] = true
+            elseif value == "false" then state[key] = false
+            elseif number then state[key] = number
+            else state[key] = value end
+          end
+        end
+        if not ct or next(state) == nil then
+          send_line("ERR\tinvalid CPU state request")
         else
-          send_json({cpu_type = (cpu_name and cpu_name ~= "") and cpu_name or "snes", updated = true})
+          local ok, err = pcall(emu.setCpuState, state, ct)
+          if not ok then
+            send_line("ERR\tCPU state update failed: " .. tostring(err))
+          else
+            send_json({cpu_type = (cpu_name and cpu_name ~= "") and cpu_name or "snes", updated = true})
+          end
         end
       end
     elseif name == "CONSOLE_STATE" then
@@ -1033,8 +1465,15 @@ local function process_bridge_command(timeout)
   if pending:find("\n", 1, true) then
     local command = pending:match("^(.-)\n")
     pending = pending:sub(#command + 2)
+    -- The token was consumed in READY; any input before AUTH_OK is a protocol
+    -- violation, and a replayed token is simply an unknown command.
+    if not authenticated then reject_auth() end
     local name, rest = command:match("^([^\t]+)\t?(.*)$")
-    handle_command(name, rest)
+    local ok, err = xpcall(handle_command, debug.traceback, name, rest)
+    if not ok then
+      io.stderr:write("A4_LUA_ERROR: " .. tostring(err) .. "\n")
+      send_line("ERR\tbridge command failed: " .. tostring(err):gsub("\n", " "))
+    end
     return true
   end
   return false
@@ -1107,6 +1546,17 @@ emu.addEventCallback(function()
   end
 end, emu.eventType.endFrame)
 emu.addEventCallback(function()
+  -- emu.step(1, stepType.step) reports its boundary through codeBreak on some
+  -- builds.  Finish exactly one pending instruction step if that is the break
+  -- we observe; unrelated bounded operations keep their existing semantics.
+  if instr_step_pending then
+    instr_step_pending.boundary = "code_break"
+    finish_instr_step()
+    -- Match frame-step semantics: hold this boundary until the client
+    -- acknowledges it, then resume for the next queued request.
+    wait_for_frame_ack()
+    return
+  end
   if trace_pending then
     local trace = trace_pending
     trace_pending = nil

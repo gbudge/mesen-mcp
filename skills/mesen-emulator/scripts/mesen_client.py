@@ -5,6 +5,11 @@ The client launches ``python3 src/server.py`` from this repository root (or
 from ``MESEN_MCP_REPO``), performs the MCP initialize handshake, and exposes
 tool calls with JSON-RPC error handling. ``tool`` returns ``structuredContent``
 when present; ``tool_raw`` returns the complete MCP result (useful for images).
+``list_tools`` exposes the merged 82-tool registry (39 legacy + 43 RE tools);
+use the ``capabilities_get`` tool for backend-advertised CPUs, mappings, and
+features. The client has no third-party dependencies and only speaks stdio.
+Replies are matched by ``id``, so concurrent tool responses may arrive out of
+order; ``begin_request``/``finish_request`` allow pipelined calls.
 
 Example:
     from mesen_client import Mesen
@@ -14,6 +19,8 @@ Example:
                rom_path="/absolute/path/to/user_game.sfc")
         print(m.tool("session_status", session="run1"))
         print(m.tool("frame_advance", session="run1", frames=1))
+        print([tool["name"] for tool in m.list_tools()])
+        print(m.tool("capabilities_get", session="run1")["data"]["features"])
 """
 
 from __future__ import annotations
@@ -72,6 +79,7 @@ class Mesen:
         self.timeout = float(timeout)
         self._next_id = 0
         self._buffer = bytearray()
+        self._pending_replies: dict[Any, dict[str, Any]] = {}
         self._closed = False
         try:
             self.proc = subprocess.Popen(
@@ -110,32 +118,46 @@ class Mesen:
             raise MesenClientError(f"Repository root is not a directory: {root}")
         return root
 
-    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Send one JSON-RPC request and return its result object."""
+    def begin_request(self, method: str, params: dict[str, Any] | None = None) -> int:
+        """Send a request without waiting; use ``finish_request`` with its id."""
         self._next_id += 1
         request_id = self._next_id
         message: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             message["params"] = params
         self._write(message)
+        return request_id
 
-        deadline = time.monotonic() + self.timeout
-        while True:
-            reply = self._read_json_line(deadline)
-            if reply.get("id") != request_id:
-                # Ignore notifications and late replies for other ids.
-                continue
-            if "error" in reply:
-                error = reply["error"]
-                if isinstance(error, dict):
-                    raise MesenClientError(
-                        f"MCP error {error.get('code', '?')}: {error.get('message', error)}"
-                    )
-                raise MesenClientError(f"MCP error: {error}")
-            result = reply.get("result")
-            if not isinstance(result, dict):
-                raise MesenClientError("MCP reply did not contain a result object")
-            return result
+    def finish_request(
+        self, request_id: int, *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Wait for one request id; out-of-order replies are buffered by id."""
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        reply = self._pending_replies.pop(request_id, None)
+        if reply is None:
+            while True:
+                reply = self._read_json_line(deadline)
+                if "id" not in reply:
+                    continue
+                if reply["id"] != request_id:
+                    self._pending_replies[reply["id"]] = reply
+                    continue
+                break
+        if "error" in reply:
+            error = reply["error"]
+            if isinstance(error, dict):
+                raise MesenClientError(
+                    f"MCP error {error.get('code', '?')}: {error.get('message', error)}"
+                )
+            raise MesenClientError(f"MCP error: {error}")
+        result = reply.get("result")
+        if not isinstance(result, dict):
+            raise MesenClientError("MCP reply did not contain a result object")
+        return result
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Send one JSON-RPC request and return its result object."""
+        return self.finish_request(self.begin_request(method, params))
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}

@@ -7,7 +7,11 @@ description: Retrieve and summarize Mesen CDL code/data metadata, mark coverage 
 
 CDL is emulator-collected metadata about memory bytes. It is not a disassembly,
 not proof of instruction execution, and not a replacement for CPU traces. Use
-local tool names; add the optional `session` to target a named emulator.
+local tool names; add the optional `session` to target a named emulator. The RE
+`coverage_*` tools can aggregate CDL with traces and user input, but they keep
+those evidence kinds distinct. Check `capabilities_get` for advertised support
+(`features.coverage_merge`, `unsupported_features`) before relying on merged
+results; tool names alone are not capability evidence.
 
 ```python
 from mesen_client import Mesen
@@ -74,6 +78,32 @@ Do not report `coveredBytes` as "bytes executed", "code coverage", or an
 instruction total. Count the four flags separately and state the window they
 came from. A flag mark means Mesen recorded that kind of reference; `code`
 marks still do not prove a byte was fetched as an instruction.
+
+## RE coverage aggregation
+
+`coverage_get` and `coverage_merge` are analysis tools, not new emulator data.
+They attach evidence kinds to records and keep CDL marks separate from trace
+observations:
+
+```python
+with Mesen() as m:
+    s = "cdl"
+    caps = m.tool("capabilities_get", session=s)["data"]
+    print(caps["features"]["coverage_merge"])
+
+    project = m.tool("analysis_create", session=s, name="cdl-project")["data"]
+    analysis_id = project["id"]
+    result = m.tool("coverage_get", session=s, analysis_id=analysis_id,
+                    source="cdl", kind="covered_bytes")["data"]
+    print(result["source"], result["kind"], result["records"])
+```
+
+A `covered_bytes` record sourced from `cdl` still means emulator metadata. Only
+records sourced from a real instruction trace may be described as observed
+execution, and even those carry their own limitations. `coverage_merge` can
+return a job when `create_job=true`; use `analysis_job_status` and
+`analysis_job_cancel` rather than assuming a synchronous result. Exports stay
+inside the server-owned state directory.
 
 ## Grow CDL with a breakpoint-driven step
 

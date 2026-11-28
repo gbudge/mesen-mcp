@@ -88,6 +88,42 @@ with Mesen() as m:
 
 `trace_stop` requires the ID returned by `trace_start`. The addresses in `trace_frames` are caller hypotheses, not identified game fields.
 
+## Instruction traces and analysis jobs
+
+The legacy `trace_*` tools record frame/clock/cycle markers. The separate
+`instruction_trace_*` tools record bounded `emu.step(..., stepType.step, ...)`
+events with explicit `pre_execution`/`post_execution` state. Check
+`capabilities_get` first: tool names alone do not advertise backend support,
+and unsupported features are listed explicitly.
+
+```python
+with Mesen() as m:
+    s = "debug"
+    caps = m.tool("capabilities_get", session=s)["data"]
+    print(caps["features"]["instruction_trace"], caps["trace_capabilities"])
+
+    started = m.tool("instruction_trace_start", session=s, label="boot",
+                     cpu="snes", frames=10, max_events=1000)["data"]
+    trace_id = started["trace_id"]
+    window = m.tool("instruction_trace_get", session=s, trace_id=trace_id,
+                    limit=50)["data"]
+    print(window["items"])
+    m.tool("instruction_trace_stop", session=s, trace_id=trace_id)
+```
+
+Only `trigger="immediate"` and `drop_policy="fail_closed"` are implemented;
+other schema values fail explicitly. Decoded mnemonics come from the
+independent Python decoder, not Mesen canonical output. SPC stepping is
+implemented but only SNES stepping was exercised on a real emulator. Memory
+accesses recorded by these traces remain unattributed emulator metadata.
+
+Long-running operations (`function_analyse`, `ir_generate`,
+`decompile_function`, `coverage_merge`) accept `create_job=true`. Poll the
+returned `job_id` with `analysis_job_status` and stop it explicitly with
+`analysis_job_cancel`; process shutdown is not job cancellation. All analysis
+projects, jobs, traces, and exports stay inside the server-owned state
+directory.
+
 ## Registers and memory
 
 ```python

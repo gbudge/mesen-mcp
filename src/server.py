@@ -8,7 +8,9 @@ import binascii
 import hashlib
 import json
 import os
+import queue
 import re
+import secrets
 import signal
 import socket
 import struct
@@ -19,10 +21,14 @@ import time
 import tempfile
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from validation import validate_tool_args
+
+from mesen_re import mcp as re_mcp
+from mesen_re.errors import AnalysisError
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = HERE / "bridge.lua"
@@ -51,9 +57,18 @@ MAX_WATCHES = 8
 MAX_BREAKPOINT_RANGE = 4096
 MAX_BREAKPOINTS = 8
 MAX_CDL_BYTES = 4 * 1024 * 1024
+MAX_CDL_ENTRIES = 4096
+MAX_CDL_RANGES = 4096
 MAX_MEMORY_WRITE = 4096
 MAX_SESSIONS = 8
+MAX_GENERIC_TRACES = 8
+MAX_SAVESTATES = 8
 MAX_BRIDGE_LINE_BYTES = 256 * 1024
+MAX_JSONRPC_LINE_BYTES = 1024 * 1024
+MAX_JSONRPC_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_CONCURRENT_REQUESTS = 8
+PENDING_REQUEST_WAIT_SECONDS = 10.0
+METADATA_TOOLS = frozenset({"session_status"})
 ROM_EXTENSIONS = {
     ".sfc": "Snes",
     ".smc": "Snes",
@@ -161,6 +176,9 @@ class Bridge:
         self.last_frame: int | None = None
         self.console: str | None = None
         self.call_lock = threading.Lock()
+        # One-time secret for this listener.  The Lua bridge must present it
+        # before it is allowed to service any command, including writes.
+        self.token = secrets.token_hex(32)
 
     def accept_ready(self, proc: subprocess.Popen[bytes]) -> None:
         deadline = time.monotonic() + 15
@@ -172,16 +190,34 @@ class Bridge:
                     "Timed out waiting for Mesen's Lua bridge. Check the Mesen version, ROM, "
                     "and Lua I/O/network settings."
                 )
+            accepted: socket.socket | None = None
             try:
-                self.peer, _ = self.listener.accept()
-                self.peer.settimeout(RPC_TIMEOUT)
+                accepted, _ = self.listener.accept()
+                self.peer = accepted
+                accepted.settimeout(RPC_TIMEOUT)
                 line = self._readline()
-                if line != b"READY":
+                expected = b"READY\t" + self.token.encode("ascii")
+                if line == b"READY":
+                    raise MesenError("Mesen bridge did not authenticate its startup response.")
+                if line != expected:
                     raise MesenError("Mesen bridge returned an invalid startup response.")
+                # The token was only ever given to this child process through
+                # its environment.  Verifying it in READY authenticates this
+                # exact peer before any command is accepted; no secret is sent
+                # to a potentially unrelated first connection.
+                accepted.sendall(b"AUTH_OK\n")
                 self.listener.close()
                 return
             except socket.timeout:
+                if accepted is not None:
+                    accepted.close()
+                    self.peer = None
                 continue
+            except MesenError:
+                if accepted is not None:
+                    accepted.close()
+                    self.peer = None
+                raise
 
     def _connection(self) -> socket.socket:
         if self.peer is None:
@@ -428,6 +464,7 @@ class Session:
         self.frame_break_waiting = False
         self.user_paused = False
         self.hold_active = bool(initial_hold)
+        self.lock = threading.RLock()
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -482,7 +519,14 @@ class MesenPlugin:
         self.sessions: dict[str, Session] = {}
         self.default_session_id: str | None = None
         self.next_session_id = 1
-        self.lock = threading.RLock()
+        self._starting_ids: set[str] = set()
+        self._default_starting = False
+        # Short-lived registry lock only. Per-session bridge I/O uses
+        # ``Session.lock`` so an RPC against one session cannot serialize
+        # metadata requests or other sessions. Never take a session lock
+        # while holding the registry lock; the reverse order is allowed.
+        self._registry_lock = threading.RLock()
+        self.shutdown_requested = False
 
     @property
     def session(self) -> Session | None:
@@ -517,20 +561,51 @@ class MesenPlugin:
     def require_session(self, args: dict[str, Any] | None = None) -> Session:
         return self._session_for(args)
 
+    @contextmanager
+    def _locked_session(self, args: dict[str, Any] | None = None):
+        """Resolve a session briefly, then hold only that session's lock."""
+        with self._registry_lock:
+            session = self.require_session(args)
+        with session.lock:
+            with self._registry_lock:
+                if self.sessions.get(session.id) is not session:
+                    raise MesenError("The selected session was stopped. Call session_start first.")
+            yield session
+
     def _forget_session(self, session: Session) -> None:
         self.sessions.pop(session.id, None)
         if self.default_session_id == session.id:
             self.default_session_id = None
+        # Drop RE trace caches only if this process actually built the facade.
+        # Cleanup must never turn session shutdown into a protocol failure.
+        services = self.__dict__.get("re_services")
+        if isinstance(services, dict):
+            release = services.get("release_session")
+            if callable(release):
+                try:
+                    release(session.id)
+                except Exception as exc:
+                    print(
+                        f"mesen MCP trace cleanup failed for {session.id}: {exc}",
+                        file=sys.stderr, flush=True,
+                    )
 
     def _allocate_session_id(self, requested: Any) -> tuple[str, bool]:
         if requested is None or requested == "":
-            while f"ses{self.next_session_id}" in self.sessions:
+            while (f"ses{self.next_session_id}" in self.sessions
+                   or f"ses{self.next_session_id}" in self._starting_ids):
                 self.next_session_id += 1
             return f"ses{self.next_session_id}", False
         if not isinstance(requested, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", requested):
             raise MesenError("session must be 1-64 characters from A-Z, a-z, 0-9, _, ., or -.")
+        # Dot IDs resolve into the shared state root and would break session
+        # isolation.  Reject them and any doubled-dot component outright.
+        if requested in {".", ".."} or ".." in requested:
+            raise MesenError("session id must not contain '.' or '..' path components.")
         if requested in self.sessions and self.sessions[requested].alive():
             raise MesenError(f"Session {requested} is already running.")
+        if requested in self._starting_ids:
+            raise MesenError(f"Session {requested} is already starting.")
         return requested, True
 
     def _require_writes(self) -> None:
@@ -708,25 +783,58 @@ class MesenPlugin:
         hold = args.get("hold", False)
         if not isinstance(hold, bool):
             raise MesenError("hold must be a boolean.")
-        with self.lock:
+        with self._registry_lock:
+            if not args.get("session") and self._default_starting:
+                raise MesenError("A default session is already starting.")
             session_id, named = self._allocate_session_id(args.get("session"))
+            self._starting_ids.add(session_id)
             if not named:
-                if self.session and self.session.alive():
-                    if self.session.rom == rom:
-                        return self._status_for(self.session)
-                    raise MesenError("A different managed Mesen session is already active; stop it first.")
-                if self.session:
-                    self.session.stop()
-                    self._forget_session(self.session)
-            else:
-                if len([item for item in self.sessions.values() if item.alive()]) >= MAX_SESSIONS:
-                    raise MesenError(f"At most {MAX_SESSIONS} managed Mesen sessions may run at once.")
+                self._default_starting = True
+        try:
+            reuse: Session | None = None
+            stale: list[Session] = []
+            with self._registry_lock:
                 previous = self.sessions.get(session_id)
                 if previous is not None:
-                    previous.stop()
-                    self._forget_session(previous)
+                    stale.append(previous)
+                if not named:
+                    existing = self.session
+                    if existing is not None and existing not in stale:
+                        stale.append(existing)
+                    if existing is not None and existing.alive() and existing.rom == rom:
+                        reuse = existing
+                    elif existing is not None and existing.alive():
+                        raise MesenError(
+                            "A different managed Mesen session is already active; stop it first."
+                        )
+                    active = {
+                        item.id for item in self.sessions.values() if item.alive()
+                    }
+                else:
+                    active = {
+                        item.id for item in self.sessions.values() if item.alive()
+                    }
+                active.update(self._starting_ids)
+                active.discard(session_id)
+                if named and len(active) >= MAX_SESSIONS:
+                    raise MesenError(
+                        f"At most {MAX_SESSIONS} managed Mesen sessions may run at once."
+                    )
+            if reuse is not None:
+                return self._status_for(reuse)
+            for owned in stale:
+                with owned.lock:
+                    owned.stop()
+                with self._registry_lock:
+                    if self.sessions.get(owned.id) is owned:
+                        self._forget_session(owned)
 
-            state_root = (self.state_dir / "sessions" / session_id) if named else self.state_dir
+            sessions_root = (self.state_dir / "sessions").resolve()
+            state_root = (sessions_root / session_id).resolve() if named else self.state_dir
+            if named and state_root.parent != sessions_root:
+                raise MesenError("session id resolves outside the managed sessions directory.")
+            if state_root.is_symlink():
+                raise MesenError("session state directory must not be a symlink.")
             state_root.mkdir(parents=True, exist_ok=True)
             xdg_config = state_root / "xdg-config"
             mesen_home = xdg_config / "MesenCE"
@@ -749,6 +857,7 @@ class MesenPlugin:
                 bridge = self.bridge_factory()
                 env = os.environ.copy()
                 env["MESEN_MCP_PORT"] = str(bridge.port)
+                env["MESEN_MCP_TOKEN"] = getattr(bridge, "token", "")
                 env["MESEN_MCP_HOLD_START"] = "1" if hold else "0"
                 env["XDG_CONFIG_HOME"] = str(xdg_config)
                 command = [
@@ -783,12 +892,14 @@ class MesenPlugin:
                 state_dir=state_root, console=console, temp_dir=temp_dir,
                 initial_hold=hold,
             )
-            self.sessions[session_id] = session
-            if not named or self.default_session_id is None:
-                self.default_session_id = session_id
+            with self._registry_lock:
+                self.sessions[session_id] = session
+                if not named or self.default_session_id is None:
+                    self.default_session_id = session_id
             try:
-                bridge.accept_ready(proc)
-                state = bridge.call("STATUS")
+                with session.lock:
+                    bridge.accept_ready(proc)
+                    state = bridge.call("STATUS")
                 parts = state.split("\t") if isinstance(state, str) else []
                 reported = parts[2] if len(parts) == 3 else "unknown"
                 if reported != "unknown" and reported != console:
@@ -796,10 +907,18 @@ class MesenPlugin:
                     raise MesenError(f"The loaded image did not start as an {label} session.")
                 session.console = console
             except Exception:
-                session.stop()
-                self._forget_session(session)
+                with session.lock:
+                    session.stop()
+                with self._registry_lock:
+                    if self.sessions.get(session_id) is session:
+                        self._forget_session(session)
                 raise
             return self._status_for(session)
+        finally:
+            with self._registry_lock:
+                self._starting_ids.discard(session_id)
+                if not named:
+                    self._default_starting = False
 
     def _discard_unresponsive_session(self, session: Session) -> None:
         if session.alive():
@@ -812,42 +931,92 @@ class MesenPlugin:
         session.bridge.close()
         if session.temp_dir is not None:
             session.temp_dir.cleanup()
-        self._forget_session(session)
+        # Callers hold this session's lock; take only the short registry lock
+        # here. No path takes a session lock while holding the registry lock.
+        with self._registry_lock:
+            self._forget_session(session)
 
     def _status_for(self, session: Session) -> dict[str, Any]:
-        if not session.paused:
-            try:
-                session.bridge.call("STATUS")
-            except MesenError:
-                if not session.alive():
-                    raise MesenError("Mesen exited; call session_start to launch another session.") from None
-                raise
-        state = "paused" if session.paused else "held" if session.hold_active else "running"
-        return {
-            "session": session.id,
-            "state": state,
-            "held": session.hold_active,
-            "rom_path": str(session.rom),
-            "pid": session.proc.pid,
-            "frame": session.bridge.last_frame,
-            "console": session.console or session.bridge.console or "Snes",
-        }
+        with session.lock:
+            with self._registry_lock:
+                if self.sessions.get(session.id) is not session:
+                    raise MesenError("The selected session was stopped. Call session_start first.")
+            if not session.paused:
+                try:
+                    session.bridge.call("STATUS")
+                except MesenError:
+                    if not session.alive():
+                        raise MesenError("Mesen exited; call session_start to launch another session.") from None
+                    raise
+            state = "paused" if session.paused else "held" if session.hold_active else "running"
+            return {
+                "session": session.id,
+                "state": state,
+                "held": session.hold_active,
+                "rom_path": str(session.rom),
+                "pid": session.proc.pid,
+                "frame": session.bridge.last_frame,
+                "console": session.console or session.bridge.console or "Snes",
+            }
 
     def status(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            requested = (args or {}).get("session")
+        """Bridge-backed status for Python callers; may perform a STATUS RPC."""
+        requested = (args or {}).get("session")
+        with self._registry_lock:
             if requested == "*":
-                return {
-                    "sessions": [
-                        self._status_for(session)
-                        for session in self.sessions.values() if session.alive()
-                    ]
-                }
-            return self._status_for(self.require_session(args))
+                sessions = [item for item in self.sessions.values() if item.alive()]
+            else:
+                session = self.require_session(args)
+        if requested == "*":
+            return {"sessions": [self._status_for(item) for item in sessions]}
+        return self._status_for(session)
+
+    def status_snapshot(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Non-blocking, cached status used by the inline MCP metadata path.
+
+        This method never performs bridge I/O.  If the owning session lock is
+        held, it still returns the last cached fields with ``busy=True`` so a
+        stalled bridge RPC cannot block the stdio read loop.
+        """
+        requested = (args or {}).get("session")
+        with self._registry_lock:
+            if requested == "*":
+                sessions = [item for item in self.sessions.values() if item.alive()]
+            else:
+                session = self.require_session(args)
+                sessions = [session]
+        snapshots = [self._snapshot_for(item) for item in sessions]
+        if requested == "*":
+            return {"sessions": snapshots}
+        return snapshots[0]
+
+    @staticmethod
+    def _snapshot_for(session: Session) -> dict[str, Any]:
+        acquired = session.lock.acquire(blocking=False)
+        try:
+            state = (
+                "paused" if session.paused else
+                "held" if session.hold_active else
+                "running"
+            )
+            if not acquired:
+                state = "busy"
+            return {
+                "session": session.id,
+                "state": state,
+                "held": session.hold_active,
+                "busy": not acquired,
+                "rom_path": str(session.rom),
+                "pid": session.proc.pid,
+                "frame": session.bridge.last_frame,
+                "console": session.console or session.bridge.console or "Snes",
+            }
+        finally:
+            if acquired:
+                session.lock.release()
 
     def screenshot(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             was_paused = session.paused
             try:
                 image = self._resume_and_call(session, "SCREENSHOT")
@@ -858,8 +1027,7 @@ class MesenPlugin:
 
     def raw_screen(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Read Mesen's native console output ARGB buffer, not PNG pixels."""
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             return self._call_while_running(session, "RAW_SCREEN")
 
     def frame_export(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -867,8 +1035,7 @@ class MesenPlugin:
         output_name = args.get("output_name", "frame")
         if not isinstance(output_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", output_name):
             raise MesenError("output_name must be 1-64 safe filename characters.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "RAW_SCREEN")
         if not isinstance(result, dict) or not isinstance(result.get("data"), str):
             raise MesenError("Mesen returned an invalid raw framebuffer.")
@@ -914,13 +1081,11 @@ class MesenPlugin:
 
     def runtime_info(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Read effective console/video timing and visible-area metadata."""
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             return self._call_while_running(session, "RUNTIME_INFO")
 
     def reset(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             if session.user_paused:
                 raise MesenError("Resume the session before resetting.")
             try:
@@ -958,8 +1123,7 @@ class MesenPlugin:
         cpu_type = args.get("cpu_type")
         if cpu_type is not None and (not isinstance(cpu_type, str) or cpu_type not in CPU_TYPES):
             raise MesenError(f"cpu_type must be one of: {', '.join(sorted(CPU_TYPES))}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             state = self._call_while_running(session, "CPU_STATE", cpu_type or "")
             if not isinstance(state, dict):
                 raise MesenError("Mesen returned an invalid CPU state.")
@@ -976,8 +1140,7 @@ class MesenPlugin:
             raise MesenError("address must be an integer from 0 to 0xFFFFFF.")
         if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_MEMORY_READ:
             raise MesenError(f"length must be an integer from 1 to {MAX_MEMORY_READ}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = self._check_memory_type(args, session)
             result = self._call_while_running(
                 session, "MEMORY_READ", f"{memory_type}\t{address}\t{length}"
@@ -993,8 +1156,7 @@ class MesenPlugin:
             raise MesenError("address must be an integer from 0 to 0xFFFFFF.")
         if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_MEMORY_DUMP:
             raise MesenError(f"length must be an integer from 1 to {MAX_MEMORY_DUMP}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = self._check_memory_type(args, session)
             result = self._call_while_running(
                 session, "MEMORY_DUMP", f"{memory_type}\t{address}\t{length}"
@@ -1023,8 +1185,7 @@ class MesenPlugin:
             raise MesenError("palette_index must be an integer from 0 to 15.")
         if isinstance(columns, bool) or not isinstance(columns, int) or not 1 <= columns <= 64:
             raise MesenError("columns must be an integer from 1 to 64.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._require_console(session, "graphics_extract", "Snes")
             result = self._call_while_running(session, "GRAPHICS_DUMP")
         if not isinstance(result, dict) or not isinstance(result.get("data"), str):
@@ -1083,8 +1244,7 @@ class MesenPlugin:
 
     def sound_extract(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._require_console(session, "sound_extract", "Snes")
             result = self._call_while_running(session, "SOUND_DUMP")
         if not isinstance(result, dict) or not isinstance(result.get("data"), str):
@@ -1160,8 +1320,7 @@ class MesenPlugin:
             raise MesenError(f"length must be an integer from 1 to {MAX_WATCH_RANGE}.")
         if not isinstance(access, str) or access not in {"read", "write", "exec"}:
             raise MesenError("access must be read, write, or exec.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = self._check_memory_type(args, session)
             if len(session.watches) >= MAX_WATCHES:
                 raise MesenError(f"At most {MAX_WATCHES} watches may be active.")
@@ -1183,8 +1342,7 @@ class MesenPlugin:
             return result
 
     def watch_list(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "WATCH_LIST")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid watch list.")
@@ -1194,8 +1352,7 @@ class MesenPlugin:
         watch_id = args.get("watch_id", "*")
         if not isinstance(watch_id, str) or (watch_id != "*" and not watch_id.startswith("w")):
             raise MesenError("watch_id must be a watch id returned by watch_add.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             if watch_id != "*" and watch_id not in session.watches:
                 raise MesenError(f"Unknown watch id: {watch_id}")
             result = self._call_while_running(session, "WATCH_CLEAR", watch_id)
@@ -1221,8 +1378,7 @@ class MesenPlugin:
         for label, value, maximum in (("port", port, 5), ("subport", subport, 7)):
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
                 raise MesenError(f"{label} must be an integer from 0 to {maximum}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             allowed = BUTTONS_BY_CONSOLE.get(session.console, BUTTONS)
             if len(buttons) > len(allowed) or any(
                 not isinstance(button, str) or button not in allowed for button in buttons
@@ -1282,8 +1438,7 @@ class MesenPlugin:
         reset = args.get("reset", False)
         if not isinstance(reset, bool):
             raise MesenError("reset must be a boolean.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             if capture_raw:
                 self._require_console(session, "raw frame capture", "Snes")
             if capture_bundle:
@@ -1364,8 +1519,7 @@ class MesenPlugin:
             minimum = 1 if label == "frames" else 0
             if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
                 raise MesenError(f"{label} must be an integer between {minimum} and {maximum}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._require_console(session, "trace_frames", "Snes")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before tracing frames.")
@@ -1393,11 +1547,12 @@ class MesenPlugin:
 
     def savestate_create(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._require_console(session, "savestate_create", "Snes")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before creating a save state.")
+            if len(session.savestates) >= MAX_SAVESTATES:
+                raise MesenError(f"At most {MAX_SAVESTATES} save states may be retained per session.")
             state_id = f"s{session.next_savestate_id}"
             result = self._resume_and_call(session, "SAVESTATE_CREATE", state_id)
             if not isinstance(result, dict) or result.get("savestate_id") != state_id:
@@ -1412,8 +1567,7 @@ class MesenPlugin:
         state_id = args.get("savestate_id")
         if not isinstance(state_id, str):
             raise MesenError("savestate_id must be returned by savestate_create.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._require_console(session, "savestate_restore", "Snes")
             if state_id not in session.savestates:
                 raise MesenError(f"Unknown save-state id: {state_id}")
@@ -1427,9 +1581,15 @@ class MesenPlugin:
             return result
 
     @staticmethod
-    def _cdl_summary(raw: bytes, memory_type: str, offset: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    def _cdl_summary(
+        raw: bytes,
+        memory_type: str,
+        offset: int,
+        retain_entries: int | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int], int]:
         entries: list[dict[str, Any]] = []
         ranges: list[dict[str, Any]] = []
+        ranges_truncated = 0
         counts = {
             "coveredBytes": 0, "codeBytes": 0, "dataBytes": 0,
             "jumpTargetBytes": 0, "subEntryPointBytes": 0, "drawnBytes": 0,
@@ -1466,21 +1626,24 @@ class MesenPlugin:
                 counts["jumpTargetBytes"] += int(jump)
                 counts["subEntryPointBytes"] += int(sub)
             counts["coveredBytes"] += int(value != 0)
-            entries.append({"address": address, **flags})
+            if retain_entries is None or len(entries) < retain_entries:
+                entries.append({"address": address, **flags})
             key = (classification, jump, sub)
             if ranges and ranges[-1]["_key"] == key:
                 ranges[-1]["end"] = address
-            else:
+            elif len(ranges) < MAX_CDL_RANGES:
                 ranges.append({
                     "_key": key, "start": address, "end": address,
                     "classification": classification,
                     "jumpTarget": jump, "subEntryPoint": sub,
                 })
+            else:
+                ranges_truncated += 1
         public_ranges = [
             {key: value for key, value in item.items() if key != "_key"}
             for item in ranges
         ]
-        return entries, public_ranges, counts
+        return entries, public_ranges, counts, ranges_truncated
 
     def _cdl_default_memory(self, session: Session) -> str:
         return {
@@ -1490,8 +1653,7 @@ class MesenPlugin:
 
     def cdl_start(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._call_while_running(session, "CDL_START")
             session.cdl_active = True
             return {
@@ -1501,8 +1663,7 @@ class MesenPlugin:
 
     def cdl_stop(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             self._call_while_running(session, "CDL_STOP")
             session.cdl_active = False
             return {"session": session.id, "active": False}
@@ -1514,8 +1675,7 @@ class MesenPlugin:
             raise MesenError("offset must be an integer from 0 to 0xFFFFFF.")
         if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_CDL_BYTES:
             raise MesenError(f"length must be an integer from 1 to {MAX_CDL_BYTES}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = args.get("memory_type") or self._cdl_default_memory(session)
             if not isinstance(memory_type, str) or memory_type not in CDL_MEMORY_TYPES:
                 raise MesenError(f"memory_type must be one of: {', '.join(sorted(CDL_MEMORY_TYPES))}.")
@@ -1527,12 +1687,16 @@ class MesenPlugin:
             raw = base64.b64decode(result["data"], validate=True)
             if len(raw) != length:
                 raise MesenError("Mesen CDL response length did not match the request.")
-            entries, ranges, counts = self._cdl_summary(raw, memory_type, offset)
+            entries, ranges, counts, ranges_truncated = self._cdl_summary(
+                raw, memory_type, offset, MAX_CDL_ENTRIES
+            )
             return {
                 "session": session.id, "memory_type": memory_type,
                 "offset": offset, "length": len(raw), "active": session.cdl_active,
                 "entries": entries, "counts": counts,
+                "entries_truncated": len(raw) - len(entries),
                 "summary_ranges": ranges,
+                "summary_ranges_truncated": ranges_truncated,
                 "sample_ranges": [item for item in ranges if item["classification"] != "unknown"][:12],
                 "note": "CDL flags are emulator-collected metadata, not proof of executed instructions.",
             }
@@ -1541,8 +1705,7 @@ class MesenPlugin:
         output_name = args.get("output_name", "cdl")
         if not isinstance(output_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", output_name):
             raise MesenError("output_name must be 1-64 safe filename characters.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = args.get("memory_type") or self._cdl_default_memory(session)
             if not isinstance(memory_type, str) or memory_type not in CDL_MEMORY_TYPES:
                 raise MesenError(f"memory_type must be one of: {', '.join(sorted(CDL_MEMORY_TYPES))}.")
@@ -1564,30 +1727,47 @@ class MesenPlugin:
                 if len(block) != min(MAX_CDL_BYTES, total - start):
                     raise MesenError("Mesen CDL export chunk had the wrong length.")
                 chunks.append(block)
-            raw = b"".join(chunks)
-            _, ranges, counts = self._cdl_summary(raw, memory_type, 0)
-            export_dir = (session.state_dir / "cdl-exports")
-            export_dir.mkdir(parents=True, exist_ok=True)
-            target = export_dir / (output_name + ".json")
-            payload = {
-                "memoryType": memory_type, "memorySize": total,
-                "flagsBase64": base64.b64encode(raw).decode("ascii"),
-                "summary": ranges, "counts": counts,
-            }
-            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            target.write_bytes(encoded)
-            return {
-                "session": session.id, "memory_type": memory_type,
-                "memory_size": total, "path": str(target), "active": session.cdl_active,
-                "sha256": hashlib.sha256(encoded).hexdigest(),
-                "counts": counts, "summary_ranges": len(ranges),
-                "note": "This file is written only inside the server-owned Mesen state directory.",
-            }
+            session_id = session.id
+            state_dir = session.state_dir
+            active = session.cdl_active
+        # Summarisation, encoding, and file I/O must not hold the session
+        # lock: CDL regions can be many MiB and are not bridge state.
+        raw = b"".join(chunks)
+        _, ranges, counts, ranges_truncated = self._cdl_summary(raw, memory_type, 0, 0)
+        export_dir = (state_dir / "cdl-exports")
+        export_dir.mkdir(parents=True, exist_ok=True)
+        target = export_dir / (output_name + ".json")
+        payload = {
+            "memoryType": memory_type, "memorySize": total,
+            "flagsBase64": base64.b64encode(raw).decode("ascii"),
+            "summary": ranges, "summaryRangesTruncated": ranges_truncated,
+            "counts": counts,
+        }
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        temp = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            with open(temp, "xb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, target)
+        finally:
+            if temp.exists():
+                temp.unlink()
+        return {
+            "session": session_id, "memory_type": memory_type,
+            "memory_size": total, "path": str(target), "active": active,
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "counts": counts, "summary_ranges": len(ranges),
+            "summary_ranges_truncated": ranges_truncated,
+            "note": "This file is written only inside the server-owned Mesen state directory.",
+        }
 
     def console_state(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "CONSOLE_STATE")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid console state.")
@@ -1595,8 +1775,7 @@ class MesenPlugin:
 
     def rom_info(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "ROM_INFO")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid ROM info response.")
@@ -1614,8 +1793,7 @@ class MesenPlugin:
                 raise MesenError(f"{label} must be an integer from 0 to {maximum}.")
         if not isinstance(buttons, dict):
             raise MesenError("buttons must be an object mapping button names to booleans.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             allowed = BUTTONS_BY_CONSOLE.get(session.console, BUTTONS)
             if any(not isinstance(key, str) or key not in allowed for key in buttons):
                 raise MesenError(f"Supported {session.console} buttons: {', '.join(allowed)}.")
@@ -1638,8 +1816,7 @@ class MesenPlugin:
         for label, value, maximum in (("port", port, 5), ("subport", subport, 7)):
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
                 raise MesenError(f"{label} must be an integer from 0 to {maximum}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "INPUT_GET", f"{port}\t{subport}")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid input state response.")
@@ -1658,8 +1835,7 @@ class MesenPlugin:
             raise MesenError("access must be read, write, or exec.")
         if cpu_type and (not isinstance(cpu_type, str) or cpu_type not in CPU_TYPES):
             raise MesenError(f"cpu_type must be one of: {', '.join(sorted(CPU_TYPES))}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = self._check_memory_type(args, session)
             if len(session.breakpoints) >= MAX_BREAKPOINTS:
                 raise MesenError(f"At most {MAX_BREAKPOINTS} breakpoints may be active.")
@@ -1679,8 +1855,7 @@ class MesenPlugin:
 
     def breakpoint_list(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "BREAKPOINT_LIST")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid breakpoint list.")
@@ -1692,8 +1867,7 @@ class MesenPlugin:
             breakpoint_id != "*" and not re.fullmatch(r"b\d+", breakpoint_id)
         ):
             raise MesenError("breakpoint_id must be a breakpoint id returned by breakpoint_add.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             if breakpoint_id != "*" and breakpoint_id not in session.breakpoints:
                 raise MesenError(f"Unknown breakpoint id: {breakpoint_id}")
             result = self._call_while_running(session, "BREAKPOINT_CLEAR", breakpoint_id)
@@ -1710,8 +1884,9 @@ class MesenPlugin:
         cpu_type = args.get("cpu_type", "")
         if cpu_type and (not isinstance(cpu_type, str) or cpu_type not in CPU_TYPES):
             raise MesenError(f"cpu_type must be one of: {', '.join(sorted(CPU_TYPES))}.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
+            if len(session.traces) >= MAX_GENERIC_TRACES:
+                raise MesenError(f"At most {MAX_GENERIC_TRACES} generic traces may be active per session.")
             result = self._call_while_running(session, "TRACE_START", cpu_type or "")
             if not isinstance(result, dict) or not isinstance(result.get("trace_id"), str):
                 raise MesenError("Mesen returned an invalid trace start response.")
@@ -1722,8 +1897,7 @@ class MesenPlugin:
         trace_id = args.get("trace_id")
         if not isinstance(trace_id, str) or not re.fullmatch(r"t\d+", trace_id):
             raise MesenError("trace_id must be a trace id returned by trace_start.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             if trace_id not in session.traces:
                 raise MesenError(f"Unknown trace id: {trace_id}")
             result = self._call_while_running(session, "TRACE_STOP", trace_id)
@@ -1734,8 +1908,7 @@ class MesenPlugin:
 
     def trace_list(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(session, "TRACE_LIST")
             if not isinstance(result, dict):
                 raise MesenError("Mesen returned an invalid trace list.")
@@ -1751,8 +1924,7 @@ class MesenPlugin:
                 any(isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255
                     for item in values)):
             raise MesenError(f"bytes must be 1-{MAX_MEMORY_WRITE} integers from 0 to 255.")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             memory_type = self._check_memory_type(args, session)
             result = self._call_while_running(
                 session, "MEMORY_WRITE",
@@ -1786,8 +1958,7 @@ class MesenPlugin:
             else:
                 raise MesenError(f"register {key} must be a boolean, integer, or simple string.")
             assignments.append(f"{key}={text}")
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             result = self._call_while_running(
                 session, "CPU_STATE_SET", f"{cpu_type or ''}\t{','.join(assignments)}"
             )
@@ -1799,8 +1970,7 @@ class MesenPlugin:
             }
 
     def pause(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             session.user_paused = True
             if not session.paused:
                 session.bridge.call("RELEASE")
@@ -1822,8 +1992,7 @@ class MesenPlugin:
             session.paused = True
 
     def resume(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            session = self.require_session(args)
+        with self._locked_session(args) as session:
             session.user_paused = False
             self._resume_process(session)
             if session.hold_active:
@@ -1832,27 +2001,30 @@ class MesenPlugin:
             return self.status(args)
 
     def shutdown(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.lock:
-            requested = (args or {}).get("session")
+        requested = (args or {}).get("session")
+        with self._registry_lock:
             if requested == "*":
-                stopped = []
-                for owned in list(self.sessions.values()):
-                    pid = owned.proc.pid
-                    owned.stop()
-                    self._forget_session(owned)
-                    stopped.append({"session": owned.id, "pid": pid})
-                return {"stopped": bool(stopped), "sessions": stopped}
-            session: Session | None
-            if requested is None or requested == "":
-                session = self.session
+                targets = list(self.sessions.values())
             else:
-                session = self.sessions.get(requested)
-            if session is None:
-                return {"stopped": False, "pid": None}
-            pid = session.proc.pid
-            session.stop()
-            self._forget_session(session)
-            return {"stopped": True, "session": session.id, "pid": pid}
+                if requested is None or requested == "":
+                    target = self.session
+                else:
+                    target = self.sessions.get(requested)
+                targets = [] if target is None else [target]
+        stopped: list[dict[str, Any]] = []
+        for owned in targets:
+            with owned.lock:
+                pid = owned.proc.pid
+                owned.stop()
+            with self._registry_lock:
+                if self.sessions.get(owned.id) is owned:
+                    self._forget_session(owned)
+            stopped.append({"session": owned.id, "pid": pid})
+        if requested == "*":
+            return {"stopped": bool(stopped), "sessions": stopped}
+        if not stopped:
+            return {"stopped": False, "pid": None}
+        return {"stopped": True, "session": stopped[0]["session"], "pid": stopped[0]["pid"]}
 
 
 def _signal_owned(proc: subprocess.Popen[bytes], sig: int) -> None:
@@ -1938,7 +2110,7 @@ TOOLS = [
         }},
         ["rom_path"],
     ),
-    _tool("session_status", "Report session state, ROM path, PID, frame, and console. Pass session='*' to list all managed sessions.", {}),
+    _tool("session_status", "Report a non-blocking cached snapshot of session state, ROM path, PID, last observed frame, and console without bridge I/O. Pass session='*' to list all managed sessions; a session whose lock is busy is reported as state='busy'.", {}),
     _tool("screen_capture", "Capture the current rendered frame as an inline PNG image.", {}),
     _tool("raw_screen", "Read Mesen's console-output ARGB8888 buffer with dimensions, frame index, and SHA-256; this is not native PPU palette data.", {}),
     _tool(
@@ -2089,6 +2261,12 @@ TOOLS = [
     _tool("session_shutdown", "Stop only Mesen processes owned by this server. Pass session='*' to stop all sessions.", {}),
 ]
 
+# Preserve the legacy definitions above as authoritative and append only the
+# new reverse-engineering tools.  mesen_re.mcp.TOOLS is a complete registry and
+# must never be concatenated onto this list (that would duplicate the legacy
+# tool names).
+TOOLS = re_mcp.merge_tools(TOOLS)
+
 def _content(value: Any) -> dict[str, Any]:
     if isinstance(value, dict) and value.get("mimeType") == "image/png":
         return {
@@ -2110,6 +2288,21 @@ def _content(value: Any) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(value)}], "structuredContent": value}
 
 
+def _re_services_for(plugin: MesenPlugin) -> Any:
+    """Return the injected reverse-engineering services for one plugin.
+
+    Services are cached on the plugin instance so projects, traces and caches
+    stay session-local.  The import is deliberately lazy: the legacy emulator
+    surface must still start if an optional analysis backend is unavailable.
+    """
+    services = plugin.__dict__.get("re_services")
+    if not isinstance(services, dict):
+        from mesen_re.services import build_services
+        services = build_services(plugin)
+        plugin.__dict__["re_services"] = services
+    return services
+
+
 def _dispatch(plugin: MesenPlugin, name: str, arguments: object) -> Any:
     spec = next((tool for tool in TOOLS if tool["name"] == name), None)
     if spec is None:
@@ -2117,7 +2310,7 @@ def _dispatch(plugin: MesenPlugin, name: str, arguments: object) -> Any:
     args = validate_tool_args(name, spec["inputSchema"], arguments)
     methods = {
         "session_start": plugin.start,
-        "session_status": plugin.status,
+        "session_status": plugin.status_snapshot,
         "screen_capture": plugin.screenshot,
         "raw_screen": plugin.raw_screen,
         "frame_export": plugin.frame_export,
@@ -2156,75 +2349,153 @@ def _dispatch(plugin: MesenPlugin, name: str, arguments: object) -> Any:
         "session_resume": plugin.resume,
         "session_shutdown": plugin.shutdown,
     }
-    return methods[name](args)
+    if name in methods:
+        return methods[name](args)
+    try:
+        return re_mcp.dispatch(name, args, _re_services_for(plugin))
+    except AnalysisError as exc:
+        raise MesenError(f"{exc.code}: {exc.message}") from exc
 
 
 _MISSING = object()
+_STDOUT_LOCK = threading.RLock()
 
 
 def _respond(message: dict[str, Any], result: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": result}) + "\n")
-    sys.stdout.flush()
+    line = json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
+    if len(line.encode("utf-8")) > MAX_JSONRPC_RESPONSE_BYTES:
+        _respond_error(
+            message.get("id"), -32000,
+            f"Response exceeded the {MAX_JSONRPC_RESPONSE_BYTES} byte MCP budget; use bounded retrieval or artifacts.",
+        )
+        return
+    with _STDOUT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 
 def _respond_error(request_id: Any, code: int, text: str) -> None:
     """Emit a JSON-RPC 2.0 error. Notifications use ``_MISSING`` for no reply."""
     if request_id is _MISSING:
         return
-    sys.stdout.write(json.dumps({
-        "jsonrpc": "2.0", "id": request_id,
-        "error": {"code": code, "message": text},
-    }) + "\n")
-    sys.stdout.flush()
+    with _STDOUT_LOCK:
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": request_id,
+            "error": {"code": code, "message": text},
+        }) + "\n")
+        sys.stdout.flush()
+
+
+def _tool_call(message: dict[str, Any], plugin: MesenPlugin) -> None:
+    """Dispatch one tools/call request and emit exactly one response."""
+    params = message.get("params", {})
+    try:
+        result = _dispatch(plugin, params.get("name", ""), params.get("arguments", {}))
+        _respond(message, _content(result))
+    except (MesenError, OSError, ValueError) as exc:
+        _respond(message, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
+    except Exception as exc:
+        # Keep stdout protocol-pure; details go to stderr for plugin diagnostics.
+        print(f"mesen MCP tool request failed: {exc}", file=sys.stderr, flush=True)
+        _respond_error(message.get("id"), -32603, "Internal plugin error")
 
 
 def serve(plugin: MesenPlugin) -> None:
-    for raw in sys.stdin:
-        message: Any = None
-        try:
-            message = json.loads(raw)
-            if not isinstance(message, dict):
-                _respond_error(None, -32600, "Invalid Request")
+    """Serve JSON-RPC lines with bounded concurrent tool execution.
+
+    Protocol metadata and ``session_status`` are answered inline from the
+    short-lived registry lock.  Other tool calls run in a bounded worker
+    pool, so a blocked bridge RPC against one session cannot prevent the
+    host from reading stdin or querying status.  Responses are serialized by
+    ``_STDOUT_LOCK`` and may arrive out of request order, which JSON-RPC 2.0
+    permits; clients match them by ``id``.
+    """
+    work: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    idle = threading.Condition()
+    pending = 0
+
+    def worker() -> None:
+        nonlocal pending
+        while True:
+            request = work.get()
+            if request is None:
+                work.task_done()
+                return
+            try:
+                _tool_call(request, plugin)
+            finally:
+                with idle:
+                    pending -= 1
+                    idle.notify_all()
+                work.task_done()
+
+    workers = [
+        threading.Thread(target=worker, name=f"mcp-request-{index}", daemon=True)
+        for index in range(MAX_CONCURRENT_REQUESTS)
+    ]
+    for thread in workers:
+        thread.start()
+
+    try:
+        for raw in sys.stdin:
+            if getattr(plugin, "shutdown_requested", False) is True:
+                break
+            if len(raw.encode("utf-8", errors="replace")) > MAX_JSONRPC_LINE_BYTES:
+                _respond_error(None, -32600, "JSON-RPC request line exceeded the configured size limit.")
                 continue
-            # JSON-RPC notifications (no id) must never receive a response.
-            if "id" not in message:
-                continue
-            method = message.get("method")
-            if method == "initialize":
-                params = message.get("params") or {}
-                requested_version = params.get("protocolVersion")
-                version = (
-                    requested_version
-                    if requested_version in SUPPORTED_PROTOCOL_VERSIONS
-                    else SUPPORTED_PROTOCOL_VERSIONS[0]
-                )
-                _respond(message, {
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "craft-anything-mesen", "version": "0.2.0"},
-                })
-            elif method == "ping":
-                _respond(message, {})
-            elif method == "tools/list":
-                _respond(message, {"tools": TOOLS})
-            elif method == "tools/call":
-                params = message.get("params", {})
-                try:
-                    result = _dispatch(plugin, params.get("name", ""), params.get("arguments", {}))
-                    _respond(message, _content(result))
-                except (MesenError, OSError, ValueError) as exc:
-                    _respond(message, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
-            elif "id" in message:
-                _respond_error(message.get("id"), -32601, "Method not found")
-        except json.JSONDecodeError as exc:
-            print(f"mesen MCP parse failed: {exc}", file=sys.stderr, flush=True)
-            _respond_error(None, -32700, "Parse error")
-        except Exception as exc:
-            # Keep stdout protocol-pure; details go to stderr for plugin diagnostics.
-            print(f"mesen MCP request failed: {exc}", file=sys.stderr, flush=True)
-            request_id = message.get("id", _MISSING) if isinstance(message, dict) else None
-            _respond_error(request_id, -32603, "Internal plugin error")
-    plugin.shutdown()
+            message: Any = None
+            try:
+                message = json.loads(raw)
+                if not isinstance(message, dict):
+                    _respond_error(None, -32600, "Invalid Request")
+                    continue
+                # JSON-RPC notifications (no id) must never receive a response.
+                if "id" not in message:
+                    continue
+                method = message.get("method")
+                if method == "initialize":
+                    params = message.get("params") or {}
+                    requested_version = params.get("protocolVersion")
+                    version = (
+                        requested_version
+                        if requested_version in SUPPORTED_PROTOCOL_VERSIONS
+                        else SUPPORTED_PROTOCOL_VERSIONS[0]
+                    )
+                    _respond(message, {
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "craft-anything-mesen", "version": "0.2.0"},
+                    })
+                elif method == "ping":
+                    _respond(message, {})
+                elif method == "tools/list":
+                    _respond(message, {"tools": TOOLS})
+                elif method == "tools/call":
+                    params = message.get("params", {})
+                    if params.get("name") in METADATA_TOOLS:
+                        _tool_call(message, plugin)
+                    else:
+                        with idle:
+                            pending += 1
+                        work.put(message)
+                elif "id" in message:
+                    _respond_error(message.get("id"), -32601, "Method not found")
+            except json.JSONDecodeError as exc:
+                print(f"mesen MCP parse failed: {exc}", file=sys.stderr, flush=True)
+                _respond_error(None, -32700, "Parse error")
+            except Exception as exc:
+                # Keep stdout protocol-pure; details go to stderr for plugin diagnostics.
+                print(f"mesen MCP request failed: {exc}", file=sys.stderr, flush=True)
+                request_id = message.get("id", _MISSING) if isinstance(message, dict) else None
+                _respond_error(request_id, -32603, "Internal plugin error")
+    finally:
+        deadline = time.monotonic() + PENDING_REQUEST_WAIT_SECONDS
+        with idle:
+            while pending and time.monotonic() < deadline:
+                idle.wait(max(0.0, deadline - time.monotonic()))
+        for _ in workers:
+            work.put(None)
+        plugin.shutdown()
 
 
 def configured_rom_roots() -> list[Path]:
@@ -2263,6 +2534,10 @@ def main() -> None:
     plugin = MesenPlugin(configured_mesen_binary(), configured_rom_roots())
 
     def shutdown_signal(_signum, _frame):
+        # Set the flag for cooperative shutdown; the legacy immediate shutdown
+        # is retained for MCP client compatibility. New long-running analysis
+        # jobs use explicit cancellation instead of relying on this handler.
+        plugin.shutdown_requested = True
         plugin.shutdown()
         raise SystemExit(0)
 
