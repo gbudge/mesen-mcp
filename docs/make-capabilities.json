@@ -95,7 +95,7 @@
       "evidence": ["No Git remote, distributable build, publication destination, release workflow, or confirmed release policy"],
       "prerequisites": ["Publication policy", "Artifact destination", "Git remote", "Authentication"],
       "side_effects": [],
-      "limitations": ["pyproject.toml 0.1.0 is development metadata, not an authorised publication version"]
+      "limitations": ["pyproject.toml 0.2.0 is development metadata, not an authorised publication version"]
     },
     {
       "application": "mesen-mcp",

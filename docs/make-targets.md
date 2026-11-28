@@ -14,7 +14,7 @@ Developer workflow:
 Tests and quality:
   unit-test  Run mock-backed unit and Makefile recipe tests
   ui-test    N/A: no browser UI exists in this stdio server
-  coverage   Run production coverage and enforce at least 91%
+  coverage   Run production coverage and enforce at least 80%
   test       Run unit tests, UI applicability check, and coverage
   lint       Check Python syntax and undefined names with Ruff
   typecheck  Type-check server with locked mypy

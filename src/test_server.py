@@ -12,7 +12,15 @@ from unittest.mock import MagicMock, patch
 from pathlib import Path
 
 import server
-from server import Bridge, MesenError, MesenPlugin, configured_mesen_binary, configured_rom_roots
+from mesen_re import mcp as re_mcp
+from server import (
+    MAX_CDL_RANGES,
+    Bridge,
+    MesenError,
+    MesenPlugin,
+    configured_mesen_binary,
+    configured_rom_roots,
+)
 
 
 class FakeProcess:
@@ -1041,6 +1049,95 @@ class PluginTests(unittest.TestCase):
         with self.assertRaisesRegex(MesenError, "Mesen exited"):
             self.plugin.status()
 
+    def test_status_snapshot_is_non_blocking_and_never_calls_the_bridge(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        session = self.plugin.session
+        original_call = session.bridge.call
+        session.bridge.call = lambda *_args, **_kwargs: self.fail(
+            "session_status snapshot must not perform bridge I/O"
+        )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_session_lock():
+            with session.lock:
+                entered.set()
+                release.wait(4.0)
+
+        holder = threading.Thread(target=hold_session_lock, daemon=True)
+        holder.start()
+        self.assertTrue(entered.wait(4.0))
+        try:
+            snapshot = self.plugin.status_snapshot()
+        finally:
+            session.bridge.call = original_call
+            release.set()
+        holder.join(timeout=4.0)
+        self.assertFalse(holder.is_alive())
+        self.assertEqual(snapshot["session"], session.id)
+        self.assertTrue(snapshot["busy"])
+        self.assertEqual(snapshot["state"], "busy")
+        self.assertEqual(snapshot["pid"], session.proc.pid)
+
+    def test_serve_answers_status_and_ping_while_a_real_session_lock_is_held(self):
+        class ObservedStdout(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.condition = threading.Condition()
+                self.lines = []
+
+            def write(self, text):
+                with self.condition:
+                    result = super().write(text)
+                    if text.endswith("\n"):
+                        self.lines.append(json.loads(text))
+                        self.condition.notify_all()
+                    return result
+
+        self.plugin.start({"rom_path": str(self.rom)})
+        session = self.plugin.session
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_session_lock():
+            with session.lock:
+                entered.set()
+                release.wait(4.0)
+
+        holder = threading.Thread(target=hold_session_lock, daemon=True)
+        holder.start()
+        self.assertTrue(entered.wait(4.0))
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "session_status"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ]
+        output = ObservedStdout()
+        errors = io.StringIO()
+
+        def run_serve():
+            with patch("server.sys.stdin", io.StringIO(
+                    "".join(json.dumps(item) + "\n" for item in requests)
+            )), patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
+                server.serve(self.plugin)
+
+        server_thread = threading.Thread(target=run_serve, daemon=True)
+        server_thread.start()
+        try:
+            with output.condition:
+                self.assertTrue(output.condition.wait_for(
+                    lambda: {line.get("id") for line in output.lines} == {1, 2}, 3.0
+                ), "status/ping were blocked by a held session lock")
+                busy_status = next(line for line in output.lines if line.get("id") == 1)
+                self.assertTrue(busy_status["result"]["structuredContent"]["busy"])
+        finally:
+            release.set()
+        holder.join(timeout=4.0)
+        server_thread.join(timeout=8.0)
+        self.assertFalse(holder.is_alive())
+        self.assertFalse(server_thread.is_alive())
+        self.assertEqual(errors.getvalue(), "")
+
 
     def test_named_sessions_are_isolated_and_default_remains_implicit(self):
         default = self.plugin.start({"rom_path": str(self.rom)})
@@ -1262,6 +1359,17 @@ class PluginTests(unittest.TestCase):
                 self.assertRaisesRegex(MesenError, "export chunk had the wrong length"):
             self.plugin.cdl_export({})
 
+    def test_cdl_summary_bounds_pathological_ranges_without_losing_counts(self):
+        raw = bytes(1 if index % 2 == 0 else 2 for index in range(MAX_CDL_RANGES + 8))
+        entries, ranges, counts, truncated = self.plugin._cdl_summary(
+            raw, "snesPrgRom", 0, retain_entries=0
+        )
+        self.assertEqual(entries, [])
+        self.assertEqual(len(ranges), MAX_CDL_RANGES)
+        self.assertEqual(truncated, 4)
+        self.assertEqual(counts["coveredBytes"], len(raw))
+        self.assertEqual(counts["codeBytes"], len(raw) // 2)
+
     def test_session_shutdown_all_stops_every_owned_session(self):
         self.plugin.start({"rom_path": str(self.rom), "session": "one"})
         self.plugin.start({"rom_path": str(self.rom), "session": "two"})
@@ -1274,7 +1382,9 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(self.plugin.session)
 
     def test_nes_chr_cdl_bit_means_drawn_not_executed(self):
-        entries, ranges, counts = self.plugin._cdl_summary(bytes([1, 0, 3]), "nesChrRom", 0x2000)
+        entries, ranges, counts, _truncated = self.plugin._cdl_summary(
+            bytes([1, 0, 3]), "nesChrRom", 0x2000
+        )
         self.assertTrue(entries[0]["drawn"])
         self.assertNotIn("code", entries[0])
         self.assertEqual(entries[0]["address"], 0x2000)
@@ -1346,16 +1456,22 @@ class BridgeProtocolTests(unittest.TestCase):
             bridge.close()
 
     def test_startup_ready_and_failure_modes(self):
-        for response in (b"READY\n", b"NOT_READY\n"):
+        for response in ("authenticated", "NOT_READY"):
             with self.subTest(response=response):
                 bridge = Bridge()
                 process = FakeProcess(1)
                 try:
                     with socket.create_connection(("127.0.0.1", bridge.port)) as client:
-                        client.sendall(response)
-                        if response == b"READY\n":
+                        payload = (
+                            f"READY\t{bridge.token}\n" if response == "authenticated"
+                            else f"{response}\n"
+                        )
+                        client.sendall(payload.encode("ascii"))
+                        if response == "authenticated":
                             bridge.accept_ready(process)
                             self.assertIsNotNone(bridge.peer)
+                            client.settimeout(2)
+                            self.assertEqual(client.recv(128).strip(), b"AUTH_OK")
                         else:
                             with self.assertRaisesRegex(MesenError, "invalid startup"):
                                 bridge.accept_ready(process)
@@ -1373,6 +1489,46 @@ class BridgeProtocolTests(unittest.TestCase):
                 bridge.accept_ready(process)
         finally:
             bridge.close()
+
+    def test_startup_authenticates_the_lua_bridge(self):
+        for token, should_fail in (
+            (None, False),
+            ("wrong-token", True),
+            ("", True),
+        ):
+            with self.subTest(token=token):
+                bridge = Bridge()
+                process = FakeProcess(3)
+                failures = []
+
+                def accept(bridge=bridge, process=process, failures=failures):
+                    try:
+                        bridge.accept_ready(process)
+                    except MesenError as exc:
+                        failures.append(exc)
+
+                worker = threading.Thread(target=accept)
+                try:
+                    worker.start()
+                    with socket.create_connection(("127.0.0.1", bridge.port)) as client:
+                        supplied = bridge.token if token is None else token
+                        client.sendall(f"READY\t{supplied}\n".encode("ascii"))
+                        client.settimeout(2)
+                        if should_fail:
+                            self.assertEqual(client.recv(128), b"")
+                        else:
+                            self.assertEqual(client.recv(128).strip(), b"AUTH_OK")
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+                    if should_fail:
+                        self.assertEqual(len(failures), 1)
+                        self.assertIn("invalid startup", str(failures[0]))
+                        self.assertIsNone(bridge.peer)
+                    else:
+                        self.assertEqual(failures, [])
+                        self.assertIsNotNone(bridge.peer)
+                finally:
+                    bridge.close()
 
     def test_readline_and_exact_length_preserve_buffered_bytes(self):
         self.writer.sendall(b"OK\nPNG\t8\n12345678JSON\t{\"frame\":9}\n")
@@ -1501,10 +1657,47 @@ class McpProtocolTests(unittest.TestCase):
             "watch_add": {"memory_type": "snesWorkRam", "address": 0},
             "breakpoint_add": {"memory_type": "snesPrgRom", "address": 0},
         }
+        id_samples = {
+            "analysis_id": "an_demo", "job_id": "job_demo", "trace_id": "it_demo",
+            "function_id": "fn_demo", "symbol_id": "sym_demo", "address": "0x008000",
+            "left_id": "left_demo", "right_id": "right_demo",
+        }
+        legacy_names = {tool["name"] for tool in re_mcp.LEGACY_TOOLS}
+
+        def stub_service(name):
+            return lambda **_kwargs: {"dispatched": name}
+
+        plugin.re_services = {
+            tool["name"]: stub_service(tool["name"])
+            for tool in server.TOOLS if tool["name"] not in legacy_names
+        }
+
+        def arguments_for(spec):
+            name = spec["name"]
+            args = dict(sample_args.get(name, {}))
+            schema = spec["inputSchema"]
+            for key in schema.get("required", []):
+                if key in args:
+                    continue
+                prop = schema["properties"][key]
+                if "enum" in prop:
+                    args[key] = prop["enum"][0]
+                elif prop.get("type") == "integer":
+                    args[key] = prop.get("minimum", 1)
+                elif prop.get("type") == "array":
+                    args[key] = []
+                elif prop.get("type") == "object":
+                    args[key] = {}
+                else:
+                    args[key] = id_samples.get(key, "demo")
+            return args
+
         for tool in server.TOOLS:
             name = tool["name"]
             with self.subTest(tool=name):
-                server._dispatch(plugin, name, sample_args.get(name, {}))
+                result = server._dispatch(plugin, name, arguments_for(tool))
+                if name not in legacy_names:
+                    self.assertEqual(result["data"], {"dispatched": name})
         self.assertEqual(plugin.start.call_count, 1)
         self.assertEqual(plugin.shutdown.call_count, 1)
         self.assertEqual(plugin.frame_advance.call_count, 1)
@@ -1530,22 +1723,23 @@ class McpProtocolTests(unittest.TestCase):
              "params": {"name": "session_status"}},
         ]
         plugin = MagicMock()
-        plugin.status.return_value = {"frame": 2}
+        plugin.status_snapshot.return_value = {"frame": 2}
         plugin.frame_advance.side_effect = MesenError("bad frames")
         output = io.StringIO()
         with patch("server.sys.stdin", io.StringIO("".join(json.dumps(item) + "\n" for item in requests))), \
                 patch("server.sys.stdout", output):
             server.serve(plugin)
         messages = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([item["id"] for item in messages], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(messages[0]["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(messages[1]["result"], {})
-        self.assertEqual(messages[2]["result"]["tools"], server.TOOLS)
-        self.assertEqual(messages[3]["result"]["structuredContent"], {"frame": 2})
-        self.assertTrue(messages[4]["result"]["isError"])
-        self.assertIn("bad frames", messages[4]["result"]["content"][0]["text"])
-        self.assertEqual(messages[5]["error"]["code"], -32601)
-        self.assertNotIn("result", messages[5])
+        by_id = {item["id"]: item for item in messages}
+        self.assertEqual(set(by_id), {1, 2, 3, 4, 5, 6})
+        self.assertEqual(by_id[1]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(by_id[2]["result"], {})
+        self.assertEqual(by_id[3]["result"]["tools"], server.TOOLS)
+        self.assertEqual(by_id[4]["result"]["structuredContent"], {"frame": 2})
+        self.assertTrue(by_id[5]["result"]["isError"])
+        self.assertIn("bad frames", by_id[5]["result"]["content"][0]["text"])
+        self.assertEqual(by_id[6]["error"]["code"], -32601)
+        self.assertNotIn("result", by_id[6])
         plugin.shutdown.assert_called_once()
 
     def test_serve_uses_protocol_errors_and_fresh_ids(self):
@@ -1557,22 +1751,102 @@ class McpProtocolTests(unittest.TestCase):
             + json.dumps({"id": 8, "method": "ping"}) + "\n"
         )
         plugin = MagicMock()
-        plugin.status.side_effect = RuntimeError("unexpected internal failure")
+        plugin.status_snapshot.side_effect = RuntimeError("unexpected internal failure")
         output, errors = io.StringIO(), io.StringIO()
         with patch("server.sys.stdin", io.StringIO(requests)), \
                 patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
             server.serve(plugin)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [6, None, None, 7, 8])
-        self.assertEqual(replies[0]["result"], {})
-        self.assertEqual(replies[1]["error"]["code"], -32700)
-        self.assertEqual(replies[2]["error"]["code"], -32600)
-        self.assertEqual(replies[3]["error"]["code"], -32603)
-        self.assertEqual(replies[4]["result"], {})
-        for reply in replies[1:4]:
+        by_id = {reply["id"]: reply for reply in replies if reply["id"] is not None}
+        protocol_errors = [reply for reply in replies if reply["id"] is None]
+        self.assertEqual(set(by_id), {6, 7, 8})
+        self.assertEqual(len(protocol_errors), 2)
+        self.assertEqual(by_id[6]["result"], {})
+        self.assertEqual(by_id[8]["result"], {})
+        self.assertEqual(by_id[7]["error"]["code"], -32603)
+        self.assertEqual([reply["error"]["code"] for reply in protocol_errors], [-32700, -32600])
+        for reply in [by_id[7], *protocol_errors]:
             self.assertNotIn("result", reply)
         self.assertIn("parse failed", errors.getvalue())
         self.assertIn("request failed", errors.getvalue())
+        plugin.shutdown.assert_called_once()
+
+    def test_serve_keeps_metadata_responsive_with_busy_request_workers(self):
+        class ObservedStdout(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.condition = threading.Condition()
+                self.lines = []
+
+            def write(self, text):
+                with self.condition:
+                    result = super().write(text)
+                    if text.endswith("\n"):
+                        self.lines.append(json.loads(text))
+                        self.condition.notify_all()
+                    return result
+
+        worker_count = server.MAX_CONCURRENT_REQUESTS
+        entered = [threading.Event() for _ in range(worker_count)]
+        release = threading.Event()
+        plugin = MagicMock()
+        plugin.status_snapshot.return_value = {"sessions": []}
+
+        def blocked(args):
+            index = int(args["session"][3:])
+            entered[index].set()
+            release.wait(4.0)
+            return {"index": index}
+
+        plugin.frame_advance.side_effect = blocked
+        requests = [
+            {"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+             "params": {"name": "frame_advance",
+                        "arguments": {"session": f"ses{index}", "frames": 1}}}
+            for index in range(worker_count)
+        ]
+        requests.extend([
+            {"jsonrpc": "2.0", "id": 101, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/call",
+             "params": {"name": "session_status"}},
+        ])
+        output = ObservedStdout()
+        errors = io.StringIO()
+
+        def run_serve():
+            with patch("server.sys.stdin", io.StringIO(
+                    "".join(json.dumps(item) + "\n" for item in requests)
+            )), patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
+                server.serve(plugin)
+
+        thread = threading.Thread(target=run_serve, daemon=True)
+        thread.start()
+        try:
+            for event in entered:
+                self.assertTrue(event.wait(4.0), "not all request workers were occupied")
+            with output.condition:
+                self.assertTrue(output.condition.wait_for(
+                    lambda: {line.get("id") for line in output.lines} >= {101, 102}, 4.0
+                ), "ping/session_status were blocked by busy tool workers")
+        finally:
+            release.set()
+        thread.join(timeout=8.0)
+        self.assertFalse(thread.is_alive(), "serve did not drain its request workers")
+
+        responses = list(output.lines)
+        by_id = {item["id"]: item for item in responses}
+        busy_ids = set(range(1, worker_count + 1))
+        self.assertEqual(set(by_id), busy_ids | {101, 102})
+        busy_positions = [responses.index(by_id[item_id]) for item_id in sorted(busy_ids)]
+        self.assertLess(responses.index(by_id[101]), min(busy_positions))
+        self.assertLess(responses.index(by_id[102]), min(busy_positions))
+        self.assertEqual(by_id[101]["result"], {})
+        self.assertEqual(by_id[102]["result"]["structuredContent"], {"sessions": []})
+        for item_id in sorted(busy_ids):
+            self.assertEqual(
+                by_id[item_id]["result"]["structuredContent"]["index"], item_id - 1
+            )
+        self.assertEqual(errors.getvalue(), "")
         plugin.shutdown.assert_called_once()
 
     def test_tools_declare_structured_output_annotations_and_session_support(self):
@@ -1635,6 +1909,47 @@ class McpProtocolTests(unittest.TestCase):
         with patch("server.os.kill", side_effect=OSError("denied")), \
                 self.assertRaisesRegex(MesenError, "Could not signal"):
             server._signal_owned(process, server.signal.SIGCONT)
+
+
+    def test_named_session_ids_cannot_escape_the_state_root(self):
+        plugin = MesenPlugin(Path("/mock/mesen"), [Path("/mock/roms")])
+        for invalid in (".", "..", "a..b", "../escape"):
+            with self.subTest(session=invalid):
+                with self.assertRaisesRegex(MesenError, "session"):
+                    plugin._allocate_session_id(invalid)
+
+    def test_oversized_jsonrpc_line_is_rejected_without_dispatch(self):
+        request = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "ping",
+            "pad": "x" * server.MAX_JSONRPC_LINE_BYTES,
+        }) + "\n"
+        plugin = MagicMock()
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("server.sys.stdin", io.StringIO(request)), \
+                patch("server.sys.stdout", output), patch("server.sys.stderr", errors):
+            server.serve(plugin)
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["error"]["code"], -32600)
+        plugin.ping.assert_not_called()
+
+    def test_oversized_jsonrpc_response_is_replaced_by_a_bounded_error(self):
+        plugin = MagicMock()
+        plugin.status_snapshot.return_value = {"blob": "x" * 400}
+        request = json.dumps({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "session_status"},
+        }) + "\n"
+        output = io.StringIO()
+        with patch("server.MAX_JSONRPC_RESPONSE_BYTES", 256), \
+                patch("server.sys.stdin", io.StringIO(request)), \
+                patch("server.sys.stdout", output):
+            server.serve(plugin)
+        reply = json.loads(output.getvalue())
+        self.assertEqual(reply["id"], 9)
+        self.assertEqual(reply["error"]["code"], -32000)
+        self.assertIn("MCP budget", reply["error"]["message"])
+        self.assertLessEqual(len(output.getvalue().encode("utf-8")), 256)
 
 
 if __name__ == "__main__":

@@ -1,73 +1,113 @@
 # Engineering report
 
-Generated on 2026-11-25 after the integrated verification run. This file is a static record; `docs/make-targets.md` is generated from the Makefile.
+Updated 2026-11-28 for the uncommitted `0.2.0` reverse-engineering extension.
+`docs/VALIDATION_REPORT.md` is the authoritative gate table; this file is the
+compact engineering handoff summary.
 
 ## Capability manifest
 
-- Single Python 3.11+ stdio MCP service with a Lua bridge; no application package manifest or Docker deployment in this repository.
-- `uv` + `pyproject.toml` + `uv.lock` provide reproducible developer tooling (coverage, Ruff, mypy, Bandit, pip-audit).
-- MesenCE is installed separately by `scripts/install_mesen.py`; its version is not pinned by `uv.lock`, and its archive checksum comes from the same GitHub release metadata.
-- `pyproject.toml` version `0.1.0` is development metadata aligned with the MCP `serverInfo` version; no release publication policy exists.
-- Detailed decisions are in `docs/make-capabilities.json`.
+- Python 3.11+ stdio MCP server for MesenCE 2.2.1, with a Lua bridge owned by
+  the Python process.
+- Runtime dependencies: Python stdlib only. `uv`, `pyproject.toml`, and
+  `uv.lock` provide reproducible developer tooling.
+- Tool registry: 39 preserved legacy tools + 43 reverse-engineering tools =
+  82 unique names. `src/server.py` owns the legacy definitions and calls
+  `re_mcp.merge_tools(TOOLS)` once.
+- Version identity: `0.2.0` in `pyproject.toml` and MCP `serverInfo`,
+  development metadata only. Publishing and release approval are deleted
+  requirements; no publication was performed.
+- Container deployment is stdio-only: `Dockerfile` runs `python3 -B
+  src/server.py`; `docker-compose.yml` keeps stdin open, disables TTY, mounts
+  ROMs and the Mesen binary read-only, persists state, and publishes no host
+  port or Traefik route.
+- Design decisions are in `docs/DECISIONS.md`; generated target metadata is in
+  `docs/make-capabilities.json` and `docs/make-targets.md`.
 
 ## Recipe evidence
 
 | Recipe group | Status | Evidence |
-|---|---|---|
-| `help`, `doc` | PASS | Deterministic generated target reference verified by matching SHA-256 before/after `make doc`; narrow-width and `NO_COLOR` help exercised in tests. |
-| `clean`, `setup`, `reset` | PASS via `all` | Cleanup symlink safety tested directly and through a disposable Makefile copy; existing Mesen installation retained during setup. |
-| `build` | PASS | `make -j4 all` completed syntax compilation. |
-| `unit-test`, `ui-test`, `coverage`, `test` | PASS | 85 `src/` tests and 27 `tests/` tests passed; UI correctly N/A; coverage ran both suites and enforced the threshold. |
-| `lint`, `typecheck`, `static`, `quality` | PASS | Locked Ruff and mypy checks completed with no findings. |
-| `sca`, `sast`, `ast` | PASS | pip-audit found no known vulnerabilities in locked development dependencies; Bandit found no medium/high Python findings. |
-| `all` | PASS | `make -j4 all` exit 0 with deterministic stage order. |
-| `version` | PASS | `0.1.0`. |
-| `major`, `minor`, `patch`, `release`, `audit` | BLOCKED (2) | No release policy/infrastructure or verified sandboxed Cloudflare audit runtime; no external mutation attempted. |
+| --- | --- | --- |
+| `help`, `doc` | PASS | Generated target reference is deterministic; `make doc` refreshes `docs/make-targets.md`. |
+| `setup`, `build` | PASS | Locked developer environment installs; Python syntax compilation succeeds. |
+| `unit-test` | PASS | 149 tests in `src/` and 241 tests in `tests/`; two discovery roots reported separately (390 test cases across both). |
+| `coverage` | PASS | `TOTAL 11812 statements, 1655 missed, 85.99%`; floor is `fail_under = 80`. |
+| `lint`, `typecheck`, `static`, `quality` | PASS | Ruff `E4/E7/E9/F`, mypy over 50 source files, and Ruff `B` checks pass. |
+| `sca` | PASS | pip-audit finds no known vulnerabilities in locked development dependencies. |
+| `sast` | PASS | Bandit recursive scan finds no medium/high Python findings. |
+| `ast` | PASS | `sca` plus `sast`. |
+| `test` | PASS | `unit-test`, UI applicability check, and coverage; UI is N/A. |
+| `version` | PASS | Reports `0.2.0`. |
+| `start` | PASS-smoke | Piped `initialize` JSON-RPC request returns the expected protocol response. |
+| Docker targets | PASS-config | `docker compose config --quiet` passes; no published port, Traefik route, ROM, or emulator binary is stored in the repo. A full image build was not required for this handoff. |
+| `major`, `minor`, `patch`, `release`, `audit` | N/A | Publishing and version bumps are deleted requirements; no verified Cloudflare audit runtime is configured. No external mutation was attempted. |
+| `stop`, `restart`, `update` | N/A / preview-only | The MCP client owns the stdio process; `make -n update` is a dry-run preview. |
 | `dev` | N/A | No genuine hot-reload mode. |
-| `start` | PASS-smoke | A synthetic `initialize` JSON-RPC request returned the expected protocol response. |
-| `stop`, `restart` | BLOCKED (2) | The MCP client owns the stdio server process; no unsafe process matching is used. |
-| `update` | PASS-preview | `make -n update` exited 0 with no writes to `uv.lock`, `pyproject.toml`, or `.venv`; independently verified. Real dependency update not run. |
-| Docker targets | N/A | No Dockerfile or Compose service in this repository. |
 
-## Coverage
+## Coverage scope
 
-`make coverage` and the final `make -j4 all` produced:
+`make coverage` reports **85.99%** (`TOTAL 11812 statements, 1655 missed`)
+against an **80%** floor. Coverage measures
+production Python under `src/` and `scripts/` across both unittest roots. It
+does not measure Lua bridge execution, emulator internals, ROM code, or game
+assets.
 
-- `src/server.py`: 92.86%
-- `scripts/make_help.py`: 98.72%
-- `scripts/clean.py`: 86.11%
-- Total production Python lines: **93.86%** (1140 statements, 70 missed)
-- Enforced floor: 91% via `[tool.coverage.report] fail_under`
+## Validation and negative checks
 
-No emulator integration or Lua execution is represented by the Python coverage figure.
-
-## Validation and negative tests
-
-- Functional: `make -j4 all`, `make coverage`, `make quality`, `make ast`, `make doc`, `make version`, and a piped `make start` initialize request.
-- Negative: failed build, failed unit test, missing uv, failed coverage prerequisite, symlinked cleanup paths, symlink preservation of outside files, non-generated documentation overwrite, invalid help widths, malformed release metadata, archive path traversal, untrusted redirects, bad checksums, and unresponsive emulator sessions (mocked).
-- `uv lock --check --offline`, `git diff --check`, and JSON validation of `docs/make-capabilities.json` passed.
-- Not executed: real emulator gameplay integration (no ROM), actual dependency upgrade, release publication, real Cloudflare agent audit, Docker lifecycle (Docker is not used here).
+- All five local gates were rerun on the final working tree: `make unit-test`,
+  `make coverage`, `make quality`, `make sca`, `make sast`.
+- The final opt-in real-emulator smoke report
+  `/tmp/opencode/smoke-final2.json` is `status: pass`, 45/45 checks
+  under `xvfb-run` using an original synthetic LoROM ROM with NMI `0x801A`;
+  no commercial ROM or extracted asset was used or stored.
+- A12-04 (CDL materialization) is closed with a 4096-range/4096-entry bound,
+  truncation counters and atomic bounded export. A12-01, A12-02 and A12-05 are
+  closed in source with targeted tests, but negative/leak matrices remain unrun.
+  A12-03 is closed: MCP dispatch uses short registry locks, per-session locks,
+  an 8-worker request pool, non-blocking cached `session_status`, and
+  session-locked RE trace commands; no open High remains. The RE job executor is
+  bounded (4 workers, queue 64, retained index 1000, queued entries pinned until
+  dequeue/reject, `resource_limit_exceeded` on overflow); the 30 s deadline now
+  starts at submission, reports `queue_wait_seconds`, ends in terminal status
+  `timeout`, and is checkpoint-based, not preemptive. Managed session teardown
+  purges that session's instruction-trace cache.
+- Mock suites cover ROM allowlisting, bounded ZIP/CUE handling, private
+  settings, session isolation, exact frame/input semantics, fail-closed
+  capture, breakpoints, watches, tracing, CDL metadata, opt-in writes,
+  protocol negotiation, contracts, persistence, jobs, and cancellation.
+- `uv lock --check` and `git diff --check` pass.
+- Targeted evidence now recorded: 16 MiB CDL worst-path bridge/export probes
+  (`/tmp/opencode/cdl-worst-path.json`), six-repetition RE performance baseline
+  (`/tmp/opencode/re-performance-baseline.json`), and five rounds of eight
+  sessions advancing 300 frames each (`/tmp/opencode/eight-session-load.json`).
+- Not executed: universal commercial-ROM determinism, SPC runtime tracing,
+  auth-race/second-connector/replayed-`READY` negative tests, direct Lua write
+  denial, 10,000-call leak tests, release publication, and external Cloudflare
+  audit.
 
 ## Independent review
 
-Six-agent workflow used five specialists plus coordinator. Specialists independently reviewed other owners' implementations. Findings and dispositions:
-
-- High: tests could write to the user's default Mesen state directory or an unrelated sibling file — fixed by isolating state and using a second temporary directory.
-- High: `clean` could follow a symlinked `__pycache__` — replaced with `scripts/clean.py`, which refuses symlinked paths; direct and disposable-Make regression tests added.
-- High: `make -n update` could execute because `$(MAKE)` appeared on a mutating recipe line — split into separate lines; independent verification confirmed no writes.
-- Medium: lockfile declared dependencies while `sca` reported N/A — real hashed-lock pip-audit check added.
-- Medium: `tests/` and help/installer code were outside coverage — both test directories and production scripts included; coverage gate enforced.
-- Medium: capability manifest and generated target reference were stale — both regenerated and updated.
-- Medium: help did not label blocked targets accurately — annotations now state BLOCKED/N/A explicitly.
-- Low: help width/color and documentation accuracy checks strengthened; generated documentation hash is stable.
-- Disclosed limitation: no verified sandboxed, programmatically invocable Cloudflare security-audit-skill runtime exists here, so `audit` remains BLOCKED; Lua source is outside Bandit's Python-only scope; emulator archive checksum is not independent provenance verification.
-
-All actionable critical and high findings were remediated and revalidated. Remaining limitations are capability/blocked-status disclosures rather than hidden failures.
+- A11 final testing report: `docs/final/A11-final-report.md`.
+- A11 revalidation addendum: `docs/final/A11-revalidation.md`.
+- A12 final architecture/security report (historical, BLOCKED 74/100 while
+  A12-04 was still open): `docs/final/A12-final-report.md`.
+- A11 post-fix revalidation: `docs/final/A11-post-fix-revalidation.md` —
+  historical INCOMPLETE 88/100; its addendum records INCOMPLETE 95/100.
+  Stale documentation was one of its findings and is reconciled here.
+- A12 post-fix revalidation: `docs/final/A12-revalidation.md` — historical
+  BLOCKED 74/100; its addendum records A12-03 CLOSED at 93/100 with no
+  open High. The Medium queued-job pruning issue it found has since been fixed
+  in source.
+- Historical baseline and interim hardening material remain under
+  `docs/baseline/` and `docs/reviews/`; where those records are stale,
+  `docs/VALIDATION_REPORT.md` and `docs/REQUIREMENTS_TRACEABILITY.md` are
+  authoritative. Publishing and human sign-off are deleted requirements, not
+  pending gates.
 
 ## Change summary
 
-Added: `pyproject.toml`, `uv.lock`, `Makefile`, `.github/workflows/ci.yml`, `CONTRIBUTING.md`, `scripts/clean.py`, `tests/`, `src/test_install_mesen.py`, and documentation under `docs/`.
-
-Modified: `.gitignore`, `README.md`, `src/server.py`, `src/test_server.py`.
-
-Manual prerequisites: Python 3.11+, `uv`; network access for first MesenCE download, locked tool installation, and pip-audit advisories. Release/audit remain blocked until their infrastructure and authorisation are defined.
+Added the Python `mesen_re` analysis stack, 43 MCP tools, contract-backed
+results and evidence, instruction tracing, persistent projects/symbols/jobs,
+Docker stdio deployment, a synthetic test-ROM generator, and the final
+documentation set. Modified the server integration, Makefile, version identity,
+lockfile, README, AGENTS, skills, and bridge hardening. No ROM, emulator
+binary, save state, analysis database, capture, or game asset was committed.

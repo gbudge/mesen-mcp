@@ -5,13 +5,28 @@ plugin; it does not add tools to Craft Anything's built-in source or registry.
 
 The server launches and owns one or more Mesen `--testRunner` processes. Each
 process runs `src/bridge.lua`, which connects to a private random loopback port
-and is the only command endpoint. Mesen stdout/stderr never enters MCP stdout,
-the server signals only processes it created, and it never attaches to unrelated
-emulator instances. Frame stepping, controller duration, traces, and replay are
-measured in exact emulated frames rather than host time.
+and is the only command endpoint. The Lua bridge presents a one-time token in
+`READY\t<token>` before any command is serviced; Python verifies it and replies
+`AUTH_OK`. Mesen stdout/stderr never enters MCP stdout, the server signals only
+processes it created, and it never attaches to unrelated emulator instances.
+Frame stepping, controller duration, traces, and replay are measured in exact
+emulated frames rather than host time.
+
+Transport is **stdio only**, both on the host and in Docker: there is no HTTP
+listener, published host port, or Traefik route. Version `0.2.0` in
+`pyproject.toml` and MCP `serverInfo` is development metadata. The user deleted
+publishing and release approval as requirements for this work; no commit, push,
+tag, PR, release, or publication was performed.
 
 The local surface is the **evidence-grade** combination of Mesen's debugger API
-with fail-closed capture checks:
+with fail-closed capture checks. It exposes 82 tools: 39 legacy emulator tools
+plus 43 reverse-engineering tools described below. The historical independent
+dispositions are A11 INCOMPLETE 95/100 and A12-03 CLOSED at 93/100 with no open
+High. All local gates pass, including CDL worst-path evidence, an RE performance
+baseline, and an eight-session real-emulator load run. The user also deleted
+human/external sign-off as a requirement; defects will be evaluated over time
+and fixed as they arise. A narrow OpenCode stdio host/client check has passed;
+see `docs/VALIDATION_REPORT.md`.
 
 - SNES, NES, PC Engine (including CD-ROM² cue sheets), and GBA sessions.
 - Named concurrent sessions with isolated state directories; omitting `session`
@@ -42,7 +57,9 @@ supply arbitrary filesystem paths.
 Every tool accepts an optional `session` string. Omit it to use the default
 active session, or pass the same name consistently to address a named session.
 `session_status(session="*")` lists all sessions and
-`session_shutdown(session="*")` stops all sessions owned by this server. Watches,
+`session_shutdown(session="*")` stops all sessions owned by this server. The
+`session_status` tool is a cached, non-blocking snapshot: it never performs
+bridge I/O and reports `state="busy"` when a session lock is held. Watches,
 breakpoints, traces, input latches, CDL markers, and save states are
 session-local. Stale or unknown IDs fail; IDs are never reused within a session.
 
@@ -113,7 +130,10 @@ recording function.
 Lua API has no CDL on/off switch; collection is continuous. `cdl_get` reads a
 zero-indexed window: entry 0 describes byte `offset` of the requested memory
 type. `cdl_export` writes a full JSON map for a PRG/CHR region inside the
-session state directory.
+session state directory. Summary ranges are bounded by `MAX_CDL_RANGES = 4096`;
+`cdl_get` and `cdl_export` report a `summary_ranges_truncated` count (the export
+file uses `summaryRangesTruncated`) while counts still cover every byte. Export
+publication is atomic (exclusive temp file, `fsync`, `os.replace`).
 
 For non-CHR regions the flags are `code`, `data`, `jumpTarget`, and
 `subEntryPoint`. They are emulator-collected metadata, not a disassembler result
@@ -122,10 +142,81 @@ covered-byte metric, not execution coverage or an executed-instruction count;
 summarize the flags separately. For NES CHR ROM, bit `0x01` means `drawn`, so
 the bridge reports `drawn`/`drawnBytes` and never calls it executed code.
 
-## Tools
+## Reverse engineering (43 new tools)
+
+`tools/list` reports 82 local tool names: the 39 legacy tools in the next section
+plus the 43 tools below. An MCP host may prefix any name with its server id, for
+example `mesen_`.
+
+| Group | New tools |
+| --- | --- |
+| Capabilities and projects | `capabilities_get`, `analysis_create`, `analysis_status`, `analysis_list`, `analysis_snapshot`, `analysis_compare`, `analysis_export`, `analysis_delete`, `analysis_job_status`, `analysis_job_cancel` |
+| Mapping and disassembly | `address_translate`, `memory_map`, `disassemble`, `disassemble_rom`, `disassemble_spc`, `disassembly_export` |
+| Instruction traces | `instruction_trace_start`, `instruction_trace_stop`, `instruction_trace_list`, `instruction_trace_get`, `instruction_trace_export`, `instruction_trace_delete` |
+| Functions and graphs | `function_discover`, `function_list`, `function_get`, `function_disassemble`, `function_analyse`, `control_flow_graph`, `call_graph`, `cross_references` |
+| Symbols | `symbol_create`, `symbol_get`, `symbol_update`, `symbol_delete`, `symbol_list`, `symbol_import`, `symbol_export` |
+| IR and decompilation | `ir_generate`, `ir_export`, `decompile_function`, `decompile_export` |
+| Coverage | `coverage_get`, `coverage_merge` |
+
+Use `capabilities_get` for discovery. Capabilities are **advertised by injected
+backends, never inferred from the presence of a tool schema**: the result reports
+supported/unsupported CPUs, cartridge mappings, features, backends, versions,
+and limitations. The current analysis backends advertise SNES and SPC only;
+NES, PC Engine, and GBA remain supported by the legacy emulator tools but have no
+RE analysis backend. SPC instruction stepping is implemented, but only SNES
+stepping was exercised on a real emulator.
+
+Other boundaries worth knowing before calling these tools:
+
+- `analysis_create` binds a project to a live session ROM or an allowlisted
+  absolute `rom_path`. Projects, traces, symbols, jobs, and SQLite state live
+  under `MESEN_STATE_DIR`; exports go only into server-owned state directories.
+  `*_delete` tools require `confirm=true`.
+- Disassembly and decompilation are independent Python output, **not** Mesen
+  canonical text. `docs/CONTRACTS.md` owns address/binary encodings, evidence
+  kinds, error codes, and `ToolResult` provenance; `docs/DECISIONS.md` records
+  the architectural decisions.
+- Legacy `trace_*` tools remain frame/clock/cycle tools. `instruction_trace_*`
+  uses Mesen `emu.step(..., stepType.step, cpuType)` with explicit
+  `pre_execution`/`post_execution` state and bounded buffers. Only
+  `trigger="immediate"` and `drop_policy="fail_closed"` are implemented; other
+  schema values fail explicitly instead of silently degrading.
+- Long operations can return a job ID when `create_job=true`. Use
+  `analysis_job_status` and `analysis_job_cancel`; cancellation is explicit and
+  reported as a `cancellation` structured error, not inferred from process
+  shutdown. The bounded executor has 4 workers, a 64-entry queue and a 1000-entry
+  retained job index; queued jobs remain resolvable until dequeue/reject, queue
+  overflow returns `resource_limit_exceeded`, and the cooperative 30 s deadline
+  returns `timeout` with a `timed_out` event. The deadline excludes queue wait
+  and is checkpoint-based rather than preemptive. MCP requests use short registry
+  locks, per-session locks, an 8-worker pool, and id-matched out-of-order replies;
+  metadata answers inline while tool workers are busy. RE instruction-trace
+  commands use the owning session's lock, never a global plugin lock.
+- `src/server.py` keeps the legacy tool definitions authoritative and merges the
+  RE schemas with `merge_tools`, so names are never duplicated. The injected
+  `ServiceFacade` is the only place that joins MCP dispatch to analysis, trace,
+  and storage backends; it never writes stdout or accepts caller-chosen export
+  paths.
+
+Example requests (see `tools/list` for full schemas):
+
+```json
+{"name":"mesen_capabilities_get","arguments":{"session":"run1"}}
+{"name":"mesen_analysis_create","arguments":{"session":"run1","name":"run1-analysis"}}
+{"name":"mesen_disassemble","arguments":{"session":"run1","address":"0x008000","length":256}}
+{"name":"mesen_instruction_trace_start","arguments":{"session":"run1","label":"boot","cpu":"snes","frames":10}}
+{"name":"mesen_analysis_job_status","arguments":{"analysis_id":"<id>","job_id":"<id>"}}
+```
+
+The prompt-side guides in `skills/mesen-emulator`, `skills/mesen-debug`, and
+`skills/mesen-codedata` show capability discovery and RE workflows using the
+same dependency-free stdio helper.
+
+## Legacy tools (39)
 
 Local tool names are listed below. An MCP host may prefix them with the server
-id, for example `mesen_`.
+id, for example `mesen_`. Together with the RE section above this is the full
+82-tool registry.
 
 | Group | Tools |
 | --- | --- |
@@ -181,9 +272,11 @@ Example MCP requests:
 ```
 
 The prompt-side guides in `skills/mesen-emulator`, `skills/mesen-debug`, and
-`skills/mesen-codedata` explain recommended workflows. The dependency-free
-helper at `skills/mesen-emulator/scripts/mesen_client.py` starts the server,
-performs the MCP handshake, and calls tools over stdio.
+`skills/mesen-codedata` explain legacy and RE workflows, including capability
+discovery. The dependency-free helper at
+`skills/mesen-emulator/scripts/mesen_client.py` starts the server over stdio,
+performs the MCP `initialize` handshake, calls tools, and exposes `list_tools()`;
+it adds no runtime dependencies.
 
 ## Dependencies
 
@@ -200,7 +293,8 @@ performs the MCP handshake, and calls tools over stdio.
 - A writable state directory. It defaults to
   `~/.local/state/craft-anything-mesen`; set `MESEN_STATE_DIR` to a writable
   path in a container. It holds per-session Mesen homes and settings,
-  extracted ZIP ROMs, `exports/*.p6`, `cdl-exports/*.json`, and capture
+  extracted ZIP ROMs, `exports/*.p6`, `cdl-exports/*.json`, instruction-trace
+  JSONL files, the RE analysis SQLite database under `analysis/`, and capture
   evidence.
 - ROMs and optional firmware supplied by the user through `MESEN_ROM_ROOTS`
   and, for PC Engine CD, `MESEN_FIRMWARE_ROOTS` / `MESEN_PCECD_FIRMWARE`.
@@ -325,6 +419,15 @@ stopping the emulator require approval for each plugin call. In another MCP
 client, enable the `mesen` toolset or point it directly at
 `src/server.py`.
 
+Docker follows the same stdio-only model. `Dockerfile` installs the headless
+runtime libraries and `CMD ["python3", "-B", "src/server.py"]`;
+`docker-compose.yml` sets `stdin_open: true`, mounts ROMs and the Mesen binary
+read-only, and publishes no host port or Traefik route. Attach an MCP client to
+the container stdio (for example `docker compose run --rm -i mesen-mcp`) instead
+of calling an HTTP endpoint. `make start` likewise runs the server in the
+foreground; clients own the process, so `make stop` and `make restart` are
+blocked by design.
+
 ## Tests and verification
 
 Mock-backed tests need no ROM:
@@ -334,38 +437,71 @@ make setup
 make unit-test
 make coverage
 make quality
+make sca
+make sast
 ```
 
-`make unit-test` runs both `src/` and `tests/` suites. `make coverage` enforces
-the configured minimum in `pyproject.toml`. The tests cover ROM allowlisting,
+`make unit-test` runs both `src/` and `tests/` suites; `make test` adds the UI
+applicability check and coverage. `make coverage` collects both suites and
+enforces the `fail_under = 80` floor in `pyproject.toml` (at least 80%); the
+final recorded report is **`TOTAL 11812 statements, 1655 missed, 85.99%`**.
+Final validation for this tree: **149 tests pass in `src/`** and **239 tests
+pass in `tests/`** (two separate discovery roots; 388 test cases across both),
+and `make quality`, `make sca`, `make sast`, and `uv lock --check` pass. Tests cover ROM allowlisting,
 bounded ZIP and CUE handling, private deterministic settings, multi-session
 isolation, exact frame/input semantics, fail-closed capture, breakpoints,
 watches, generic traces, CDL markers and metadata, opt-in writes, protocol
-negotiation, and centralized validation.
+negotiation, the 43 RE tools and their contracts, and centralized validation.
 
-The real-emulator smoke test is opt-in and skips cleanly without a ROM:
+The real-emulator smoke test is opt-in and skips cleanly without a ROM. On
+headless Linux, wrap it with `xvfb-run -a`; the server itself never starts Xvfb
+or sets `DISPLAY`:
 
 ```sh
-MESEN_ROM_ROOTS=/absolute/rom/directory \
-MESEN_TEST_ROM=/absolute/rom/directory/game.sfc \
-MESEN_BIN=/absolute/path/to/Mesen \
-python3 scripts/integration_smoke.py
+xvfb-run -a env \
+  MESEN_ROM_ROOTS=/absolute/rom/directory \
+  MESEN_TEST_ROM=/absolute/rom/directory/game.sfc \
+  MESEN_BIN=/absolute/path/to/Mesen \
+  python3 scripts/integration_smoke.py
 ```
 
-It prints one structured JSON report and exits non-zero if any check fails.
-Earlier real MesenCE 2.2.1 runs against `smbas.sfc` completed bounded replay and
-input scenarios; those results demonstrate those scenarios only, not universal
-game determinism or native PPU palette parity.
+It prints one structured JSON report and exits non-zero if any check fails. The
+final real MesenCE 2.2.1 smoke report is
+`/tmp/opencode/smoke-final2.json`: `status: pass`, 45/45 checks, from
+`xvfb-run -a env MESEN_ROM_ROOTS=/tmp/opencode
+MESEN_TEST_ROM=/tmp/opencode/mcp-instr-test.sfc python3
+scripts/integration_smoke.py`. The synthetic ROM uses NMI vector `0x801A`, with
+reset/IRQ at `0x8000`. Earlier runs against `smbas.sfc` completed bounded replay
+and input scenarios; those results demonstrate those scenarios only, not
+universal game determinism or native PPU palette parity.
 
 ## Privacy and licensing
 
 Never commit ROMs, emulator binaries/firmware, save RAM, savestate blobs, CDL
-exports, captured game content, or extracted assets. Keep real ROMs outside the
-repo and pass them only through `MESEN_ROM_ROOTS` plus `MESEN_TEST_ROM` or an
-explicit absolute path.
+exports, RE analysis databases/traces/exports, captured game content, or
+extracted assets. Keep real ROMs outside the repo and pass them only through
+`MESEN_ROM_ROOTS` plus `MESEN_TEST_ROM` or an explicit absolute path. State-dir
+artifacts are local evidence, not repository material.
 
 This wrapper is original code and does not vendor Mesen's GPL sources or third
 party patches. The emulator binary remains a separate user-supplied dependency.
+
+## Documentation map
+
+Present in this tree:
+
+- [Architecture](docs/ARCHITECTURE.md), [MCP tools](docs/MCP_TOOLS.md), and [MCP schemas](docs/MCP_SCHEMAS.md)
+- [Capabilities](docs/CAPABILITIES.md) and [shared RE contracts](docs/CONTRACTS.md)
+- [Architecture decisions](docs/DECISIONS.md) and [requirements traceability](docs/REQUIREMENTS_TRACEABILITY.md)
+- [Testing](docs/TESTING.md), [validation report](docs/VALIDATION_REPORT.md), [engineering report](docs/engineering-report.md), and [generated Make targets](docs/make-targets.md)
+- [Change log](docs/CHANGELOG.md) and [A0 consolidated handoff report](docs/agents/A0-report.md)
+- Independent final reports: [A11](docs/final/A11-final-report.md), [A11 revalidation](docs/final/A11-revalidation.md), [A11 post-fix](docs/final/A11-post-fix-revalidation.md), [A12](docs/final/A12-final-report.md), and [A12 revalidation](docs/final/A12-revalidation.md)
+- API evidence in [A1 baseline](docs/baseline/A1-api-report.md) and the tracing report in [A4](docs/agents/A4-report.md)
+
+Use `tools/list` for authoritative per-tool input schemas and
+[shared RE contracts](docs/CONTRACTS.md) for record shapes. Final gate numbers
+are in the linked validation report; historical baseline and interim review
+files are retained for provenance.
 
 ## Makefile commands
 
