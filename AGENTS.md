@@ -30,7 +30,7 @@ This repo is a standalone stdio MCP server for MesenCE 2.2.1.
 
 ## Tool map
 
-Use these local tool names (an MCP host may prefix them with its server id):
+Use these local tool names (an MCP host may prefix them with its server id). OpenCode V2 Code Mode groups them as `tools.mesen.<name>` in `execute`; leave the server's `codemode` unset (default `true`) instead of publishing all 82 as native provider tools. See `README.md` → `Configure Craft Anything` → `OpenCode host configuration`.
 
 - Session: `session_start`, `session_status`, `session_pause`, `session_resume`, `session_shutdown`, `reset`, `rom_info`, `runtime_info`, `console_state`.
 - Execution and input: `controller_input`, `input_set`, `input_get`, `frame_advance`, `trace_frames`, `trace_start`, `trace_stop`, `trace_list`.

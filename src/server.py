@@ -1348,6 +1348,48 @@ class MesenPlugin:
                 raise MesenError("Mesen returned an invalid watch list.")
             return result
 
+    def watch_drain(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        args = args or {}
+        output_name = args.get("output_name", "watch-events")
+        if not isinstance(output_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", output_name):
+            raise MesenError("output_name must be 1-64 safe filename characters.")
+        with self._locked_session(args) as session:
+            result = self._call_while_running(session, "WATCH_DRAIN")
+            if not isinstance(result, dict):
+                raise MesenError("Mesen returned an invalid watch drain response.")
+            session_id = session.id
+            state_dir = session.state_dir
+        export_dir = state_dir / "watch-exports"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        target = export_dir / (output_name + ".json")
+        payload = {
+            "session": session_id,
+            "events": result.get("events", []),
+            "dropped_events": result.get("dropped_events", 0),
+            "drained": result.get("drained", len(result.get("events", []))),
+            "watches": result.get("watches", []),
+            "capacity": result.get("capacity"),
+        }
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(temp, "xb") as handle:
+                handle.write(encoded); handle.flush(); os.fsync(handle.fileno())
+            os.replace(temp, target)
+        finally:
+            if temp.exists():
+                temp.unlink()
+        return {
+            "session": session_id,
+            "path": str(target),
+            "drained": payload["drained"],
+            "dropped_events": payload["dropped_events"],
+            "watches": payload["watches"],
+            "capacity": payload["capacity"],
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "note": "Drained watch events were written inside the server-owned session state directory.",
+        }
+
     def watch_clear(self, args: dict[str, Any]) -> dict[str, Any]:
         watch_id = args.get("watch_id", "*")
         if not isinstance(watch_id, str) or (watch_id != "*" and not watch_id.startswith("w")):
@@ -1773,6 +1815,242 @@ class MesenPlugin:
                 raise MesenError("Mesen returned an invalid console state.")
             return {"session": session.id, "console": session.console, "state": result}
 
+    def frame_sequence_capture(self, args: dict[str, Any]) -> dict[str, Any]:
+        frames = args.get("frames")
+        if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= MAX_INPUT_FRAMES:
+            raise MesenError(f"frames must be an integer from 1 to {MAX_INPUT_FRAMES}.")
+        capture_raw = args.get("capture_raw", False)
+        capture_bundle = args.get("capture_bundle", False)
+        include_ppu_scalars = args.get("include_ppu_scalars", True)
+        memory_reads = args.get("memory_reads", [])
+        output_name = args.get("output_name", "frame-sequence")
+        if not isinstance(capture_raw, bool):
+            raise MesenError("capture_raw must be a boolean.")
+        if not isinstance(capture_bundle, bool):
+            raise MesenError("capture_bundle must be a boolean.")
+        if capture_bundle and not capture_raw:
+            raise MesenError("capture_bundle requires capture_raw=true.")
+        if not isinstance(include_ppu_scalars, bool):
+            raise MesenError("include_ppu_scalars must be a boolean.")
+        if not isinstance(output_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", output_name):
+            raise MesenError("output_name must be 1-64 safe filename characters.")
+        if not isinstance(memory_reads, list) or len(memory_reads) > 16:
+            raise MesenError("memory_reads must be a list of at most 16 read specs.")
+        normalized_reads = []
+        for item in memory_reads:
+            if not isinstance(item, dict):
+                raise MesenError("each memory_reads entry must be an object.")
+            mt = item.get("memory_type")
+            addr = item.get("address")
+            length = item.get("length", 16)
+            label = item.get("label")
+            if not isinstance(mt, str):
+                raise MesenError("memory_reads[].memory_type must be a string.")
+            if isinstance(addr, bool) or not isinstance(addr, int) or not 0 <= addr <= 0xFFFFFF:
+                raise MesenError("memory_reads[].address must be an integer from 0 to 0xFFFFFF.")
+            if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_MEMORY_READ:
+                raise MesenError(f"memory_reads[].length must be an integer from 1 to {MAX_MEMORY_READ}.")
+            if label is not None and (not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", label)):
+                raise MesenError("memory_reads[].label must be 1-32 safe characters when provided.")
+            normalized_reads.append({"memory_type": mt, "address": addr, "length": length, "label": label})
+
+        with self._locked_session(args) as session:
+            if capture_raw:
+                self._require_console(session, "raw frame capture", "Snes")
+            if capture_bundle:
+                self._require_console(session, "capture_bundle", "Snes")
+            for item in normalized_reads:
+                self._check_memory_type({"memory_type": item["memory_type"]}, session)
+            if session.paused and session.user_paused:
+                raise MesenError("Resume the session before capturing a frame sequence.")
+
+            session_id = session.id
+            state_dir = session.state_dir
+            console = session.console
+            out_dir = state_dir / "frame-sequences" / output_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "session": session_id,
+                "console": console,
+                "output_name": output_name,
+                "frames_requested": frames,
+                "capture_raw": capture_raw,
+                "capture_bundle": capture_bundle,
+                "include_ppu_scalars": include_ppu_scalars,
+                "memory_reads": normalized_reads,
+                "frames": [],
+            }
+            expected_start = session.bridge.last_frame
+            try:
+                for index in range(frames):
+                    if capture_raw:
+                        command = "FRAME_ADVANCE_END_FRAME_BUNDLE" if capture_bundle else "FRAME_ADVANCE_END_FRAME"
+                    else:
+                        command = "FRAME_ADVANCE"
+                    result = self._resume_and_call(session, command, "1")
+                    self._clear_hold(session)
+                    if not isinstance(result, dict):
+                        raise MesenError("Mesen returned an invalid frame-advance response.")
+                    hit = bool(result.get("breakpoint_hit") or result.get("breakpoint_hits"))
+                    if result.get("frames_advanced") != 1 and not hit:
+                        raise MesenError("Mesen did not advance the requested number of frames.")
+                    if capture_raw and result.get("capture_source") != "end_frame":
+                        raise MesenError("Mesen returned a raw frame from the wrong capture boundary.")
+                    if result.get("start_frame") is None or result.get("frame") is None:
+                        raise MesenError("Mesen returned missing frame metadata.")
+                    if expected_start is not None and result.get("start_frame") != expected_start:
+                        raise MesenError(
+                            f"Non-consecutive frame sequence at index {index}: expected start_frame {expected_start}, got {result.get('start_frame')}"
+                        )
+                    if not hit and result.get("frame") != result.get("start_frame") + 1:
+                        raise MesenError(
+                            f"Non-consecutive frame sequence at index {index}: frame {result.get('frame')} != start_frame+1"
+                        )
+                    _signal_owned(session.proc, signal.SIGSTOP)
+                    session.paused = True
+                    session.frame_break_waiting = True
+
+                    record: dict[str, Any] = {
+                        "index": index,
+                        "start_frame": result.get("start_frame"),
+                        "frame": result.get("frame"),
+                        "frames_advanced": result.get("frames_advanced"),
+                        "breakpoint_hit": result.get("breakpoint_hit"),
+                        "breakpoint_stopped": hit,
+                    }
+                    # capture hashes/artifacts
+                    if capture_raw:
+                        raw = None
+                        if isinstance(result.get("argb"), (bytes, bytearray)):
+                            raw = bytes(result["argb"])
+                        elif isinstance(result.get("data"), str):
+                            # bridge may return base64 field named data; keep bounded handling
+                            try:
+                                raw = base64.b64decode(result["data"], validate=True)
+                            except Exception:
+                                raw = None
+                        if raw is not None:
+                            record["raw_argb_sha256"] = hashlib.sha256(raw).hexdigest()
+                            record["raw_argb_bytes"] = len(raw)
+                            raw_path = out_dir / f"frame_{index:04d}.argb"
+                            raw_path.write_bytes(raw)
+                            record["raw_argb_path"] = str(raw_path)
+                        record["raw_format"] = result.get("format")
+                        record["width"] = result.get("width")
+                        record["height"] = result.get("height")
+                        record["cpu_pc"] = result.get("cpu_pc")
+                        if isinstance(result.get("sha256"), str):
+                            record["raw_reported_sha256"] = result["sha256"]
+                    if capture_bundle and isinstance(result.get("end_frame_bundle"), dict):
+                        bundle_meta = {}
+                        for key, value in result["end_frame_bundle"].items():
+                            if not isinstance(value, dict):
+                                continue
+                            b64 = value.get("base64")
+                            if isinstance(b64, str):
+                                blob = base64.b64decode(b64, validate=True)
+                                bpath = out_dir / f"frame_{index:04d}_{key}.bin"
+                                bpath.write_bytes(blob)
+                                bundle_meta[key] = {
+                                    "path": str(bpath),
+                                    "bytes": len(blob),
+                                    "sha256": hashlib.sha256(blob).hexdigest(),
+                                    "start": value.get("start"),
+                                    "memory_type": value.get("memory_type"),
+                                }
+                            else:
+                                # keep bounded metadata when bridge doesn't inline bytes
+                                bundle_meta[key] = {k: v for k, v in value.items() if k in ("sha256", "bytes", "start", "memory_type")}
+                        record["bundle"] = bundle_meta
+                    # optional ppu scalars
+                    if include_ppu_scalars and session.console == "Snes":
+                        try:
+                            console_state = self._call_while_running(session, "CONSOLE_STATE")
+                            if isinstance(console_state, dict):
+                                ppu = console_state.get("ppu")
+                                if isinstance(ppu, dict):
+                                    scalars = {}
+                                    for k, v in ppu.items():
+                                        if isinstance(v, (int, float, bool, str)) or v is None:
+                                            scalars[k] = v
+                                    # keep bounded
+                                    for key in ["frameCount", "scanline", "cycle", "hClock", "vCounter"]:
+                                        if key in scalars:
+                                            pass
+                                    record["ppu_frameCount"] = ppu.get("frameCount")
+                                    record["ppu_scanline"] = ppu.get("scanline")
+                                    record["ppu_cycle"] = ppu.get("cycle")
+                        except Exception:
+                            record["ppu_error"] = "console_state_unavailable"
+                    # memory reads
+                    if normalized_reads:
+                        reads_out = []
+                        for spec in normalized_reads:
+                            mr = self._call_while_running(
+                                session, "MEMORY_READ",
+                                f"{spec['memory_type']}\t{spec['address']}\t{spec['length']}",
+                            )
+                            if not isinstance(mr, dict):
+                                raise MesenError("Mesen returned an invalid memory read during frame sequence.")
+                            data = None
+                            if isinstance(mr.get("data"), str):
+                                data = base64.b64decode(mr["data"], validate=True)
+                            elif isinstance(mr.get("bytes"), list):
+                                data = bytes(int(b) & 0xFF for b in mr["bytes"])
+                            if data is None:
+                                raise MesenError("Mesen returned an invalid memory read during frame sequence.")
+                            entry = {
+                                "label": spec.get("label"),
+                                "memory_type": spec["memory_type"],
+                                "address": spec["address"],
+                                "length": len(data),
+                                "sha256": hashlib.sha256(data).hexdigest(),
+                            }
+                            if len(data) <= 64:
+                                entry["base64"] = base64.b64encode(data).decode("ascii")
+                            else:
+                                mpath = out_dir / f"frame_{index:04d}_{spec.get('label') or spec['memory_type']}_{spec['address']}.bin"
+                                mpath.write_bytes(data)
+                                entry["path"] = str(mpath)
+                            reads_out.append(entry)
+                        record["memory_reads"] = reads_out
+
+                    manifest["frames"].append(record)
+                    expected_start = result.get("frame")
+                    if hit:
+                        manifest["stopped_early"] = True
+                        manifest["stop_reason"] = "breakpoint"
+                        break
+            except (MesenError, OSError) as exc:
+                manifest["error"] = str(exc)
+                # persist manifest before re-raising
+                manifest_path = out_dir / "manifest.json"
+                manifest_path.write_text(json.dumps(manifest, indent=2))
+                if isinstance(exc, MesenError) and "unresponsive" in str(exc).lower():
+                    raise
+                raise
+
+            manifest["complete"] = not manifest.get("stopped_early") and len(manifest["frames"]) == frames
+            manifest_path = out_dir / "manifest.json"
+            manifest_encoded = json.dumps(manifest, indent=2).encode("utf-8")
+            manifest_path.write_bytes(manifest_encoded)
+            # bounded response
+            return {
+                "session": session_id,
+                "output_dir": str(out_dir),
+                "manifest_path": str(manifest_path),
+                "manifest_sha256": hashlib.sha256(manifest_encoded).hexdigest(),
+                "frames_requested": frames,
+                "frames_captured": len(manifest["frames"]),
+                "complete": manifest["complete"],
+                "stopped_early": manifest.get("stopped_early", False),
+                "first_frame": manifest["frames"][0]["frame"] if manifest["frames"] else None,
+                "last_frame": manifest["frames"][-1]["frame"] if manifest["frames"] else None,
+                "frame_indexes": [f["frame"] for f in manifest["frames"]],
+                "note": "Per-frame artifacts and full manifest were written inside the server-owned session state directory.",
+            }
+
+
     def rom_info(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
         with self._locked_session(args) as session:
@@ -2064,8 +2342,9 @@ def _tool(
     mutating = {
         "session_start", "session_pause", "session_resume", "session_shutdown",
         "reset", "controller_input", "input_set", "frame_advance", "trace_frames",
+        "frame_sequence_capture",
         "savestate_create", "savestate_restore", "memory_write", "cpu_state_set",
-        "watch_add", "watch_clear", "breakpoint_add", "breakpoint_clear",
+        "watch_add", "watch_clear", "watch_drain", "breakpoint_add", "breakpoint_clear",
         "trace_start", "trace_stop", "cdl_start", "cdl_stop", "cdl_export",
         "frame_export",
     }
@@ -2167,6 +2446,31 @@ TOOLS = [
         ["frames", "x_address", "y_address", "sprite_slot"],
     ),
     _tool(
+        "frame_sequence_capture",
+        "Capture a bounded consecutive frame sequence. Advances one frame at a time, fails closed on frame/boundary mismatch, and writes per-frame artifacts plus a manifest under the session state directory (never an arbitrary path).",
+        {
+            "frames": {"type": "integer", "minimum": 1, "maximum": MAX_INPUT_FRAMES},
+            "capture_raw": {"type": "boolean", "default": False, "description": "SNES only: capture raw ARGB per frame at end_frame boundary."},
+            "capture_bundle": {"type": "boolean", "default": False, "description": "SNES only: capture WRAM/VRAM/CGRAM/OAM bundle per frame (requires capture_raw)."},
+            "include_ppu_scalars": {"type": "boolean", "default": True, "description": "Include selected PPU scalar counters in each record when available."},
+            "memory_reads": {
+                "type": "array", "maxItems": 16, "default": [],
+                "items": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {
+                        "label": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9_.-]+$"},
+                        "memory_type": {"type": "string", "enum": sorted(ALL_MEMORY_TYPES)},
+                        "address": _ADDRESS,
+                        "length": {"type": "integer", "minimum": 1, "maximum": MAX_MEMORY_READ, "default": 16},
+                    },
+                    "required": ["memory_type", "address"],
+                },
+            },
+            "output_name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.-]+$", "default": "frame-sequence"},
+        },
+        ["frames"],
+    ),
+    _tool(
         "trace_start",
         "Start a generic trace window with frame, master-clock, and CPU-cycle start markers for a CPU.",
         {"cpu_type": {"type": "string", "enum": sorted(CPU_TYPES)}},
@@ -2229,6 +2533,8 @@ TOOLS = [
     _tool("watch_list", "List active memory watches and their bounded event history.", {}),
     _tool("watch_clear", "Remove one memory watch, or all watches and events when watch_id is omitted.",
           {"watch_id": {"type": "string", "pattern": "^w\\d+$"}}),
+    _tool("watch_drain", "Drain buffered watch events to a JSON file under the session state directory and clear the in-memory event buffer/cursor. Never writes to an arbitrary caller-supplied path.",
+          {"output_name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_.-]+$", "default": "watch-events"}}),
     _tool(
         "breakpoint_add",
         "Add a bounded memory breakpoint. A hit can make frame_advance stop early and return breakpoint_hit.",
@@ -2318,6 +2624,7 @@ def _dispatch(plugin: MesenPlugin, name: str, arguments: object) -> Any:
         "reset": plugin.reset,
         "rom_info": plugin.rom_info,
         "console_state": plugin.console_state,
+        "frame_sequence_capture": plugin.frame_sequence_capture,
         "controller_input": plugin.input,
         "input_set": plugin.input_set,
         "input_get": plugin.input_get,
@@ -2338,6 +2645,7 @@ def _dispatch(plugin: MesenPlugin, name: str, arguments: object) -> Any:
         "watch_add": plugin.watch_add,
         "watch_list": plugin.watch_list,
         "watch_clear": plugin.watch_clear,
+        "watch_drain": plugin.watch_drain,
         "breakpoint_add": plugin.breakpoint_add,
         "breakpoint_list": plugin.breakpoint_list,
         "breakpoint_clear": plugin.breakpoint_clear,

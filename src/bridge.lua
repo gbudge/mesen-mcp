@@ -648,10 +648,12 @@ local function handle_command(name, rest)
         breakpoint_hits_dropped = 0
         end_frame_capture = end_frame
         last_end_frame_capture = nil
-        -- A one-frame ppuFrame step can break in the current frame before
-        -- any endFrame callback. Arm a later break, then request the break
-        -- at the target endFrame instead; only return if frame ids agree.
-        emu.step(end_frame and frames == 1 and 2 or frames, emu.stepType.ppuFrame)
+        -- A one-frame ppuFrame step can break before endFrame on some
+        -- builds. Step the exact requested count; if codeBreak arrives
+        -- without a matching end-frame capture, the codeBreak handler
+        -- retries once from the same boundary.
+        frame_advance_pending.retries = 0
+        emu.step(frames, emu.stepType.ppuFrame)
       end
     elseif name == "TRACE_FRAMES" then
       local frames_text, x_text, y_text, sprite_text =
@@ -984,6 +986,29 @@ local function handle_command(name, rest)
         watches = active,
         events = watch_events,
         dropped_events = watch_events_dropped,
+        capacity = watch_event_capacity,
+      })
+    elseif name == "WATCH_DRAIN" then
+      local active = {}
+      for watch_id, watch in pairs(watches) do
+        active[#active + 1] = {
+          watch_id = watch_id,
+          address = watch.address,
+          length = watch.last_address - watch.address + 1,
+          access = watch.access,
+        }
+      end
+      table.sort(active, function(a, b) return a.watch_id < b.watch_id end)
+      local drained = watch_events
+      local dropped = watch_events_dropped
+      watch_events = {}
+      watch_events_dropped = 0
+      send_json({
+        watches = active,
+        events = drained,
+        dropped_events = dropped,
+        drained = #drained,
+        capacity = watch_event_capacity,
       })
     elseif name == "WATCH_CLEAR" then
       local watch_id = rest
@@ -1539,10 +1564,7 @@ emu.addEventCallback(function()
         capture.frame = (state.frameCount or 0) + 1
         capture.before_frame = state.frameCount or 0
         last_end_frame_capture = capture
-        if final_frame and frame_advance_pending.frames == 1 then
-          emu.breakExecution()
-        end
-    end
+      end
   end
 end, emu.eventType.endFrame)
 emu.addEventCallback(function()
@@ -1570,35 +1592,55 @@ emu.addEventCallback(function()
   end
   if frame_advance_pending then
     local requested = frame_advance_pending
-    frame_advance_pending = nil
     local state = emu.getState()
     if requested.capture_end_frame then
+      local expected_frame = requested.start_frame + requested.frames
+      local at = state.frameCount or requested.start_frame
       if last_end_frame_capture and
-          last_end_frame_capture.frame == state.frameCount then
+          last_end_frame_capture.frame == at and
+          at == expected_frame then
+        frame_advance_pending = nil
         send_captured_raw(last_end_frame_capture, requested.start_frame, requested.frames)
+        end_frame_capture = nil
+        last_end_frame_capture = nil
+        wait_for_frame_ack()
       else
-        -- Never present a code-break buffer or an earlier end-frame as
-        -- the requested frame's exact end-frame capture.
+        -- A one-frame PPU step can hit codeBreak before the endFrame event
+        -- has been observed. Retry once from the same boundary, advancing
+        -- only the remaining frames so we never skip or double-count.
+        local remaining = expected_frame - at
+        local bp_hit = (#breakpoint_hits > 0) or (breakpoint_hits_dropped > 0)
+        if (not bp_hit) and (requested.retries or 0) < 1 and remaining >= 1 and remaining <= 300 and at < expected_frame then
+          requested.retries = (requested.retries or 0) + 1
+          frame_advance_pending = requested
+          emu.step(remaining, emu.stepType.ppuFrame)
+          return
+        end
+        frame_advance_pending = nil
+        end_frame_capture = nil
+        local last = last_end_frame_capture
+        last_end_frame_capture = nil
         send_line("ERR\tno matching end-frame capture for completed step" ..
           " (start=" .. tostring(requested.start_frame) ..
           ", requested=" .. tostring(requested.frames) ..
-          ", at_break=" .. tostring(state.frameCount) ..
-          ", last_end=" .. tostring(last_end_frame_capture and
-            last_end_frame_capture.frame or "none") .. ")")
+          ", at_break=" .. tostring(at) ..
+          ", last_end=" .. tostring(last and last.frame or "none") .. ")")
+        wait_for_frame_ack()
       end
-      end_frame_capture = nil
-      last_end_frame_capture = nil
     elseif requested.capture then
+      frame_advance_pending = nil
       send_raw_screen(requested.start_frame, requested.frames)
+      wait_for_frame_ack()
     else
+      frame_advance_pending = nil
       send_json(with_breakpoints({
         frames_advanced = requested.frames,
         start_frame = requested.start_frame,
         frame = state.frameCount,
       }))
+      -- Keep the exact step boundary stable until the next request acknowledges.
+      wait_for_frame_ack()
     end
-    -- Keep the exact step boundary stable until the next request acknowledges.
-    wait_for_frame_ack()
   elseif input_completion then
     local completed = input_completion
     input_completion = nil

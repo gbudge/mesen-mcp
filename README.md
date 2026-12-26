@@ -419,6 +419,41 @@ stopping the emulator require approval for each plugin call. In another MCP
 client, enable the `mesen` toolset or point it directly at
 `src/server.py`.
 
+### OpenCode host configuration
+
+OpenCode V2 should leave `codemode` unset, which means its default `true`.
+Code Mode groups this server's 82 tools under the `mesen` server and calls
+them from `execute` as `tools.mesen.<local_tool_name>(...)`; the local names
+and schemas in this document are unchanged.
+
+```jsonc title="~/.config/opencode/opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "mesen": {
+        "type": "local",
+        "command": ["python3", "-B", "/absolute/path/to/mesen-mcp/src/server.py"],
+        "cwd": "/absolute/path/to/mesen-mcp",
+        "protocol": "legacy",
+        "environment": {
+          "MESEN_BIN": "/absolute/path/to/Mesen",
+          "MESEN_ROM_ROOTS": "/absolute/rom/root",
+          "MESEN_STATE_DIR": "/writable/state/dir"
+        }
+      }
+    }
+  }
+}
+```
+
+Do not set `"codemode": false` for normal use. That publishes all 82 tool
+schemas as native provider tools and has been observed to break `openai/...`
+sessions through the ChatGPT backend. Set it only if a specific project needs
+native direct tools and uses a provider that tolerates them. A project-level
+override replaces the whole `mesen` server object, so repeat every required
+field in the override.
+
 Docker follows the same stdio-only model. `Dockerfile` installs the headless
 runtime libraries and `CMD ["python3", "-B", "src/server.py"]`;
 `docker-compose.yml` sets `stdin_open: true`, mounts ROMs and the Mesen binary

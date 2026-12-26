@@ -180,7 +180,10 @@ class FakeBridge:
                 ),
             }
             if command == "FRAME_ADVANCE_END_FRAME_BUNDLE":
-                result["end_frame_bundle"] = {"workram": {"sha256": "mock"}}
+                result["end_frame_bundle"] = {
+                    "workram": {"memory_type": "snesWorkRam", "start": 0, "base64": base64.b64encode(b"\x00" * 16).decode("ascii")},
+                    "vram": {"memory_type": "snesVideoRam", "start": 0, "base64": base64.b64encode(b"\x01" * 8).decode("ascii")},
+                }
             return result
         if command == "SAVESTATE_CREATE":
             return {"savestate_id": payload, "created": True}
@@ -1429,6 +1432,77 @@ class PluginTests(unittest.TestCase):
             self.plugin.savestate_restore({"savestate_id": "s1"})
 
 
+    def test_frame_sequence_capture_writes_manifest_and_consecutive_frames(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with patch("server._signal_owned"):
+            result = self.plugin.frame_sequence_capture({
+                "frames": 3,
+                "capture_raw": True,
+                "capture_bundle": True,
+                "include_ppu_scalars": False,
+                "memory_reads": [{"label": "wram", "memory_type": "snesWorkRam", "address": 0, "length": 4}],
+                "output_name": "seq",
+            })
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["frames_captured"], 3)
+        self.assertEqual(result["frame_indexes"], [18, 19, 20])
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        self.assertEqual([f["index"] for f in manifest["frames"]], [0, 1, 2])
+        starts = [f["start_frame"] for f in manifest["frames"]]
+        frames = [f["frame"] for f in manifest["frames"]]
+        self.assertEqual(frames, [s + 1 for s in starts])
+        self.assertEqual(starts, [17, 18, 19])
+        for rec in manifest["frames"]:
+            self.assertIn("raw_argb_sha256", rec)
+            self.assertIn("bundle", rec)
+            self.assertTrue(Path(rec["raw_argb_path"]).is_file())
+            self.assertTrue(Path(rec["bundle"]["workram"]["path"]).is_file())
+            self.assertEqual(len(rec["memory_reads"]), 1)
+            self.assertEqual(rec["memory_reads"][0]["label"], "wram")
+        cmds = [c for c in FakeBridge.instances[0].calls if c[0].startswith("FRAME_ADVANCE")]
+        self.assertEqual(cmds, [("FRAME_ADVANCE_END_FRAME_BUNDLE", "1")] * 3)
+
+    def test_frame_sequence_capture_fails_closed_on_frame_gap(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        original = bridge.call
+        n = {"count": 0}
+        def gappy(command, payload=""):
+            if command.startswith("FRAME_ADVANCE"):
+                n["count"] += 1
+                result = original(command, payload)
+                if n["count"] == 2:
+                    result["frame"] = result["start_frame"] + 2
+                    bridge.last_frame = result["frame"]
+                return result
+            return original(command, payload)
+        bridge.call = gappy
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "Non-consecutive frame sequence"):
+            self.plugin.frame_sequence_capture({"frames": 3, "capture_raw": True, "output_name": "gap"})
+        manifest = json.loads((Path(self.plugin.session.state_dir) / "frame-sequences" / "gap" / "manifest.json").read_text())
+        self.assertIn("error", manifest)
+        self.assertEqual(len(manifest["frames"]), 1)
+
+    def test_watch_drain_exports_and_clears_buffer(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        def drain_call(command, payload=""):
+            bridge.calls.append((command, payload))
+            if command == "WATCH_DRAIN":
+                return {"watches": [{"watch_id": "w1"}], "events": [{"watch_id": "w1", "address": 1}], "dropped_events": 2, "drained": 1, "capacity": 256}
+            if command == "STATUS":
+                return f"STATUS\t17\t{self.console}"
+            return {"ok": True}
+        bridge.call = drain_call
+        result = self.plugin.watch_drain({"output_name": "evt"})
+        self.assertEqual(result["drained"], 1)
+        self.assertEqual(result["dropped_events"], 2)
+        self.assertTrue(Path(result["path"]).is_file())
+        payload = json.loads(Path(result["path"]).read_text())
+        self.assertEqual(payload["events"][0]["watch_id"], "w1")
+        self.assertEqual(payload["dropped_events"], 2)
+
+
 class BridgeProtocolTests(unittest.TestCase):
     def setUp(self):
         self.reader, self.writer = socket.socketpair()
@@ -1647,6 +1721,7 @@ class McpProtocolTests(unittest.TestCase):
         sample_args = {
             "session_start": {"rom_path": "/allowed/game.sfc"},
             "controller_input": {"buttons": ["A"]},
+            "frame_sequence_capture": {"frames": 1},
             "trace_frames": {"frames": 1, "x_address": 0, "y_address": 1, "sprite_slot": 0},
             "trace_stop": {"trace_id": "t1"},
             "savestate_restore": {"savestate_id": "s1"},
@@ -1655,6 +1730,7 @@ class McpProtocolTests(unittest.TestCase):
             "memory_dump": {"memory_type": "snesWorkRam", "length": 1},
             "memory_write": {"memory_type": "snesWorkRam", "address": 0, "bytes": [1]},
             "watch_add": {"memory_type": "snesWorkRam", "address": 0},
+            "watch_drain": {"output_name": "watch-events"},
             "breakpoint_add": {"memory_type": "snesPrgRom", "address": 0},
         }
         id_samples = {
@@ -1663,6 +1739,8 @@ class McpProtocolTests(unittest.TestCase):
             "left_id": "left_demo", "right_id": "right_demo",
         }
         legacy_names = {tool["name"] for tool in re_mcp.LEGACY_TOOLS}
+        # New legacy-style emulator tools added in server.py (not in the RE module's legacy copy).
+        legacy_names.update({"frame_sequence_capture", "watch_drain"})
 
         def stub_service(name):
             return lambda **_kwargs: {"dispatched": name}
