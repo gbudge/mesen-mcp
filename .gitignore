@@ -22,3 +22,7 @@
 *.brr
 *.sav
 *.srm
+
+issues/
+docs/
+
