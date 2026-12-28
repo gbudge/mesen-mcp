@@ -1,0 +1,9 @@
+# Lefthook config: keep uv.lock in sync with pyproject.toml on every commit.
+# Teammates install once (`brew install lefthook` + `lefthook install`); the
+# hook itself is version-controlled, so no per-machine git config is needed.
+pre-commit:
+  parallel: true
+  commands:
+    uv-lock:
+      # Always run (no glob/tags filter), then stage uv.lock only if it changed.
+      run: "command -v uv >/dev/null 2>&1 || exit 0; uv lock && git add uv.lock"
