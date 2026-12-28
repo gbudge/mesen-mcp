@@ -31,7 +31,6 @@ local saved_state_bytes = 0
 
 local pending = ""
 local pressed = {}
-local release_after = 0
 local watches = {}
 local watch_count = 0
 local watch_events = {}
@@ -40,9 +39,14 @@ local watch_events_dropped = 0
 local saved_states = {}
 local next_state_callback = nil
 local frame_advance_pending = nil
+local sequence_pending = nil
+local reset_pending = false
+-- A callback blocked at endFrame is a stable boundary even if the SNES CPU
+-- is waiting for NMI. emu.breakExecution() only stops at the next CPU
+-- instruction, which may be in the following frame.
+local held_end_frame = nil
 local trace_pending = nil
 local pending_input = nil
-local input_completion = nil
 local end_frame_capture = nil
 local last_end_frame_capture = nil
 local breakpoints = {}
@@ -60,6 +64,7 @@ local cdl_active = false
 local initial_hold_active = os.getenv("MESEN_MCP_HOLD_START") == "1"
 local json_encode
 local take_breakpoint_json
+local wait_for_frame_ack
 
 -- Mesen exposes Debug variants for some RAM regions in some builds. Accept the
 -- canonical names used by the MCP tool schemas and fall back when necessary.
@@ -107,16 +112,6 @@ local function default_memory_name()
   if console == "PcEngine" then return "pceMemory" end
   if console == "Gba" then return "gbaMemory" end
   return "snesMemory"
-end
-
-local function wait_for_frame_ack()
-  peer:settimeout(0.5)
-  local ack, err = peer:receive("*l")
-  while not ack and err == "timeout" do
-    ack, err = peer:receive("*l")
-  end
-  peer:settimeout(0)
-  if ack == "FRAME_ACK" then emu.resume() end
 end
 
 local function release_initial_hold()
@@ -198,7 +193,7 @@ local function send_raw_screen(start_frame, frames_advanced)
   end
   local breakpoint_json = take_breakpoint_json()
   send_line("RAW\t" .. width .. "\t" .. height .. "\t" ..
-    tostring(emu.getState().frameCount or 0) .. "\t" .. #raw .. "\t" ..
+    tostring(held_end_frame or emu.getState().frameCount or 0) .. "\t" .. #raw .. "\t" ..
     tostring(start_frame or -1) .. "\t" .. tostring(frames_advanced or 0) ..
     "\t" .. tostring(cpu and cpu.pc or -1) .. "\t" .. #state_sample ..
     "\tcode_break\t" .. #breakpoint_json)
@@ -259,8 +254,8 @@ local function capture_current_raw(bundle)
   return capture
 end
 
-local function send_captured_raw(capture, start_frame, frames_advanced)
-  local breakpoint_json = take_breakpoint_json()
+local function send_captured_raw(capture, start_frame, frames_advanced, preserve_breakpoints)
+  local breakpoint_json = preserve_breakpoints and "" or take_breakpoint_json()
   send_line("RAW\t" .. capture.width .. "\t" .. capture.height .. "\t" ..
     tostring(capture.frame) .. "\t" .. #capture.raw .. "\t" ..
     tostring(start_frame or -1) .. "\t" .. tostring(frames_advanced or 0) ..
@@ -621,10 +616,12 @@ local function handle_command(name, rest)
         local state = emu.getState()
         release_initial_hold()
         set_buttons(buttons, port, subport)
-        release_after = frames + 1
         breakpoint_hits = {}
         breakpoint_hits_dropped = 0
-        pending_input = {frames = frames, start_frame = state.frameCount}
+        pending_input = {
+          frames = frames, start_frame = held_end_frame or state.frameCount,
+          end_frame = true,
+        }
       else
         send_line("ERR\tinvalid or overlapping frame duration")
       end
@@ -648,12 +645,45 @@ local function handle_command(name, rest)
         breakpoint_hits_dropped = 0
         end_frame_capture = end_frame
         last_end_frame_capture = nil
-        -- A one-frame ppuFrame step can break before endFrame on some
-        -- builds. Step the exact requested count; if codeBreak arrives
-        -- without a matching end-frame capture, the codeBreak handler
-        -- retries once from the same boundary.
         frame_advance_pending.retries = 0
         emu.step(frames, emu.stepType.ppuFrame)
+      end
+    elseif name == "FRAME_SEQUENCE" then
+      local frames_text, bundle_text, reads_text = rest:match("^(%d+)\t([01])\t?(.*)$")
+      local frames = tonumber(frames_text)
+      if not frames or frames < 1 or frames > 300 or sequence_pending or
+          frame_advance_pending or trace_pending or pending_input then
+        send_line("ERR\tinvalid or overlapping frame sequence")
+      else
+        local reads = {}
+        local valid = true
+        for spec in string.gmatch(reads_text or "", "[^;]+") do
+          local region, address_text, length_text =
+            spec:match("^([%w_]+),(%d+),(%d+)$")
+          local memory_type = region and mem_type(region)
+          local address, length = tonumber(address_text), tonumber(length_text)
+          if not memory_type or not address or not length or length < 1 or
+              length > 256 or address + length > emu.getMemorySize(memory_type) or
+              #reads >= 16 then
+            valid = false
+            break
+          end
+          reads[#reads + 1] = {memory_type = memory_type, address = address, length = length}
+        end
+        if not valid then
+          send_line("ERR\tinvalid frame sequence memory reads")
+        else
+          release_initial_hold()
+          sequence_pending = {
+            start_frame = held_end_frame or emu.getState().frameCount, frames = frames,
+            count = 0, bundle = bundle_text == "1", reads = reads,
+          }
+          breakpoint_hits = {}
+          breakpoint_hits_dropped = 0
+          -- Stop at the target endFrame, not one inputPolled callback later.
+          -- Re-arming ppuFrame steps across codeBreak callbacks skips a frame
+          -- on MesenCE 2.2.1; this path has one bounded endFrame deadline.
+        end
       end
     elseif name == "TRACE_FRAMES" then
       local frames_text, x_text, y_text, sprite_text =
@@ -667,12 +697,11 @@ local function handle_command(name, rest)
       else
         release_initial_hold()
         trace_pending = {
-          frames = frames, start_frame = emu.getState().frameCount,
+          frames = frames, start_frame = held_end_frame or emu.getState().frameCount,
           x = x, y = y, sprite = sprite, samples = {},
         }
         breakpoint_hits = {}
         breakpoint_hits_dropped = 0
-        emu.step(frames, emu.stepType.ppuFrame)
       end
     elseif name == "SAVESTATE_CREATE" then
       local state_id = rest
@@ -712,6 +741,7 @@ local function handle_command(name, rest)
               state_size = #state,
               state_header_hex = table.concat(header),
             })
+            wait_for_frame_ack()
           else
             send_line("ERR\tcould not create save state")
           end
@@ -736,6 +766,7 @@ local function handle_command(name, rest)
               restored = true,
               frame = emu_state.frameCount,
             })
+            wait_for_frame_ack()
           else
             send_line("ERR\tcould not restore save state")
           end
@@ -743,7 +774,6 @@ local function handle_command(name, rest)
       end
     elseif name == "RELEASE" then
       set_buttons("")
-      release_after = 0
       send_line("OK")
     elseif name == "RELEASE_HOLD" then
       local released = release_initial_hold()
@@ -752,13 +782,13 @@ local function handle_command(name, rest)
       send_json({hold_active = initial_hold_active, frame = emu.getState().frameCount})
     elseif name == "STATUS" then
       local state = emu.getState()
-      send_line("STATUS\t" .. tostring(state.frameCount or 0) .. "\t" .. tostring(state.consoleType or "unknown"))
+      send_line("STATUS\t" .. tostring(held_end_frame or state.frameCount or 0) .. "\t" .. tostring(state.consoleType or "unknown"))
     elseif name == "RUNTIME_INFO" then
       local state = emu.getState()
       local size = emu.getScreenSize()
       local surface = emu.getDrawSurfaceSize(emu.drawSurface.consoleScreen)
       send_json({
-        frame = state.frameCount, console = state.consoleType,
+        frame = held_end_frame or state.frameCount, console = state.consoleType,
         region = state.region, clock_rate = state.clockRate,
         screen_size = size, surface = surface, input = emu.getInput(0),
       })
@@ -781,13 +811,14 @@ local function handle_command(name, rest)
       send_json(summary)
     elseif name == "RESET" then
       set_buttons("")
-      release_after = 0
       release_initial_hold()
       local ok, err = pcall(emu.reset)
       if ok then
         saved_states = {}
         saved_state_bytes = 0
-        send_json({reset = true, frame = emu.getState().frameCount})
+        -- emu.reset queues a system action. Do not advertise a new frame
+        -- until Mesen fires its actual reset event.
+        reset_pending = true
       else
         send_line("ERR\treset failed: " .. tostring(err))
       end
@@ -1065,7 +1096,7 @@ local function handle_command(name, rest)
           -- Only report and interrupt an in-flight bounded operation. A passive
           -- watch or an idle session must not be left paused by a breakpoint
           -- hit, nor by an unbounded hit list.
-          if frame_advance_pending or trace_pending or pending_input then
+          if frame_advance_pending or sequence_pending or trace_pending or pending_input then
             if #breakpoint_hits < 256 then
               breakpoint_hits[#breakpoint_hits + 1] = hit
               if #breakpoint_hits == 1 then
@@ -1476,6 +1507,47 @@ local function handle_command(name, rest)
     end
 end
 
+local held_setup_commands = {
+  INPUT_SET = true, INPUT_GET = true, CONSOLE_STATE = true, ROM_INFO = true,
+  STATUS = true, HOLD_STATUS = true, RUNTIME_INFO = true, STATE_SUMMARY = true,
+  CPU_STATE = true, MEMORY_READ = true, MEMORY_DUMP = true,
+  RAW_SCREEN = true, SCREENSHOT = true, GRAPHICS_DUMP = true, SOUND_DUMP = true,
+  WATCH_ADD = true, WATCH_LIST = true, WATCH_CLEAR = true, WATCH_DRAIN = true,
+  BREAKPOINT_ADD = true, BREAKPOINT_LIST = true, BREAKPOINT_CLEAR = true,
+  CDL_START = true, CDL_STOP = true, CDL_SIZE = true, CDL_DUMP = true,
+  TRACE_START = true, TRACE_STOP = true, TRACE_LIST = true,
+  RESET = true,
+}
+
+wait_for_frame_ack = function()
+  peer:settimeout(0.5)
+  local ack, err = peer:receive("*l")
+  while not ack and err == "timeout" do ack, err = peer:receive("*l") end
+  peer:settimeout(0)
+  while ack and ack ~= "FRAME_ACK" do
+    -- Service setup RPCs at the held boundary instead of advancing a frame.
+    local name, rest = ack:match("^([^\t]+)\t?(.*)$")
+    if name ~= "FRAME_SEQUENCE" and name ~= "TRACE_FRAMES" and name ~= "INPUT" and
+        not held_setup_commands[name] then
+      send_line("ERR\tcommand requires frame acknowledgement")
+    else
+      local ok, problem = xpcall(handle_command, debug.traceback, name, rest)
+      if not ok then send_line("ERR\tbridge command failed: " .. tostring(problem):gsub("\n", " ")) end
+      if (name == "FRAME_SEQUENCE" and sequence_pending) or
+          (name == "TRACE_FRAMES" and trace_pending) or
+          (name == "INPUT" and pending_input) or reset_pending then
+        emu.resume()
+        return
+      end
+    end
+    peer:settimeout(0.5)
+    ack, err = peer:receive("*l")
+    while not ack and err == "timeout" do ack, err = peer:receive("*l") end
+    peer:settimeout(0)
+  end
+  if ack == "FRAME_ACK" then emu.resume() end
+end
+
 local function process_bridge_command(timeout)
   peer:settimeout(timeout)
   local chunk, err, partial = peer:receive("*l")
@@ -1506,7 +1578,7 @@ end
 
 local function on_input_polled()
   -- Persistent input latches are applied every poll; bounded controller_input
-  -- presses are reapplied by the release_after block below.
+  -- presses are reapplied until their exact end-frame boundary.
   for _, latch in pairs(input_latches) do
     if latch.subport == 0 then
       emu.setInput(latch.buttons, latch.port)
@@ -1516,24 +1588,20 @@ local function on_input_polled()
   end
   process_bridge_command(0)
 
-  if release_after > 0 then
-    release_after = release_after - 1
-    if release_after == 0 then
-      set_buttons("")
-      if pending_input then
-        input_completion = pending_input
-        pending_input = nil
-        emu.breakExecution()
-      end
-    else
-      -- setInput is only effective until the *next* inputPolled callback.
-      -- Reapply both bounded presses and any persistent latch for this port.
-      send_input(merged_active_input())
-    end
-  end
+  -- setInput lasts only until the next inputPolled callback.
+  if pending_input then send_input(merged_active_input()) end
 end
 
 emu.addEventCallback(on_input_polled, emu.eventType.inputPolled)
+emu.addEventCallback(function()
+  if reset_pending then
+    reset_pending = false
+    held_end_frame = emu.getState().frameCount or 0
+    send_json({reset = true, frame = held_end_frame})
+    wait_for_frame_ack()
+    held_end_frame = nil
+  end
+end, emu.eventType.reset)
 emu.addEventCallback(function()
   -- Service bounded setup RPCs before the first frame executes. LuaSocket's
   -- short receive timeout keeps this a deterministic command boundary rather
@@ -1543,17 +1611,92 @@ emu.addEventCallback(function()
   end
 end, emu.eventType.startFrame)
 emu.addEventCallback(function()
+  if pending_input and pending_input.end_frame then
+    local input = pending_input
+    local frame = (emu.getState().frameCount or 0) + 1
+    if frame >= input.start_frame + input.frames then
+      pending_input = nil
+      set_buttons("")
+      held_end_frame = frame
+      send_json(with_breakpoints({
+        frames_held = input.frames, start_frame = input.start_frame,
+        released = true, frame = frame,
+      }))
+      wait_for_frame_ack()
+      held_end_frame = nil
+    end
+  end
+  if sequence_pending then
+    local seq = sequence_pending
+    local frame = (emu.getState().frameCount or 0) + 1
+    if frame < seq.start_frame + seq.count + 1 then
+      -- A callback held at endFrame can be entered again for that same
+      -- frame when execution resumes. It is not a new frame or artifact.
+    elseif frame ~= seq.start_frame + seq.count + 1 then
+      seq.error = "non-consecutive end-frame boundary"
+      emu.breakExecution()
+    elseif seq.count < seq.frames and not seq.error then
+      local capture = capture_current_raw(seq.bundle)
+      if not capture then
+        seq.error = "could not capture end-frame state"
+        emu.breakExecution()
+      else
+        local reads = {}
+        for _, spec in ipairs(seq.reads) do
+          local hex = {}
+          for address = spec.address, spec.address + spec.length - 1 do
+            hex[#hex + 1] = string.format("%02x", emu.read(address, spec.memory_type, false))
+          end
+          reads[#reads + 1] = table.concat(hex)
+        end
+        -- The end-frame callback is the only place where frame-aligned
+        -- memory and pixels are read. Stream each bounded artifact rather
+        -- than holding the entire sequence in Lua memory.
+        capture.ppu_json = json_encode({scalars = capture.ppu_json, reads = reads})
+        capture.frame = frame
+        send_captured_raw(capture, frame - 1, 1, true)
+        seq.count = seq.count + 1
+        if seq.count == seq.frames and #breakpoint_hits == 0 and breakpoint_hits_dropped == 0 then
+          sequence_pending = nil
+          held_end_frame = frame
+          send_json(with_breakpoints({
+            sequence_complete = true, frames_captured = seq.count,
+            start_frame = seq.start_frame, frame = frame,
+          }))
+          wait_for_frame_ack()
+          held_end_frame = nil
+        end
+      end
+    end
+  end
   if trace_pending then
     local sample = trace_pending
     local frame = (emu.getState().frameCount or 0) + 1
-    local oam = sample.sprite * 4
-    sample.samples[#sample.samples + 1] = {
-      frame = frame,
-      x = emu.read(sample.x, emu.memType.snesWorkRam, false),
-      y = emu.read(sample.y, emu.memType.snesWorkRam, false),
-      sprite_x = emu.read(oam, emu.memType.snesSpriteRam, false),
-      sprite_y = emu.read(oam + 1, emu.memType.snesSpriteRam, false),
-    }
+    local expected = sample.start_frame + #sample.samples + 1
+    if frame > expected then
+      sample.error = "non-consecutive trace boundary"
+      emu.breakExecution()
+    elseif frame == expected then
+      local oam = sample.sprite * 4
+      sample.samples[#sample.samples + 1] = {
+        frame = frame,
+        x = emu.read(sample.x, emu.memType.snesWorkRam, false),
+        y = emu.read(sample.y, emu.memType.snesWorkRam, false),
+        sprite_x = emu.read(oam, emu.memType.snesSpriteRam, false),
+        sprite_y = emu.read(oam + 1, emu.memType.snesSpriteRam, false),
+      }
+      if #sample.samples == sample.frames and
+          #breakpoint_hits == 0 and breakpoint_hits_dropped == 0 then
+        trace_pending = nil
+        held_end_frame = frame
+        send_json({
+          frames_advanced = sample.frames, start_frame = sample.start_frame,
+          frame = frame, samples = sample.samples,
+        })
+        wait_for_frame_ack()
+        held_end_frame = nil
+      end
+    end
   end
   if end_frame_capture and frame_advance_pending then
     local state = emu.getState()
@@ -1576,6 +1719,30 @@ emu.addEventCallback(function()
     finish_instr_step()
     -- Match frame-step semantics: hold this boundary until the client
     -- acknowledges it, then resume for the next queued request.
+    wait_for_frame_ack()
+    return
+  end
+  if pending_input and pending_input.end_frame then
+    local input = pending_input
+    pending_input = nil
+    set_buttons("")
+    send_json(with_breakpoints({
+      frames_held = input.frames, start_frame = input.start_frame,
+      released = false, frame = emu.getState().frameCount,
+    }))
+    wait_for_frame_ack()
+    return
+  end
+  if sequence_pending then
+    local seq = sequence_pending
+    sequence_pending = nil
+    local at = emu.getState().frameCount or 0
+    send_json(with_breakpoints({
+      sequence_complete = not seq.error and seq.count == seq.frames and
+        at == seq.start_frame + seq.frames,
+      frames_captured = seq.count, start_frame = seq.start_frame,
+      frame = at, error = seq.error,
+    }))
     wait_for_frame_ack()
     return
   end
@@ -1641,16 +1808,5 @@ emu.addEventCallback(function()
       -- Keep the exact step boundary stable until the next request acknowledges.
       wait_for_frame_ack()
     end
-  elseif input_completion then
-    local completed = input_completion
-    input_completion = nil
-    local state = emu.getState()
-    send_json(with_breakpoints({
-      frames_held = completed.frames,
-      start_frame = completed.start_frame,
-      released = true,
-      frame = state.frameCount,
-    }))
-    wait_for_frame_ack()
   end
 end, emu.eventType.codeBreak)

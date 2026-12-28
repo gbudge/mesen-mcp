@@ -142,6 +142,22 @@ class MesenError(Exception):
     pass
 
 
+class FrameBoundaryError(MesenError):
+    """A completed bridge response violates an exact frame boundary."""
+
+
+HELD_SETUP_COMMANDS = frozenset({
+    "INPUT_SET", "INPUT_GET", "CONSOLE_STATE", "ROM_INFO", "STATUS",
+    "HOLD_STATUS", "RUNTIME_INFO", "STATE_SUMMARY", "CPU_STATE",
+    "MEMORY_READ", "MEMORY_DUMP", "RAW_SCREEN", "SCREENSHOT",
+    "GRAPHICS_DUMP", "SOUND_DUMP", "WATCH_ADD", "WATCH_LIST",
+    "WATCH_CLEAR", "WATCH_DRAIN", "BREAKPOINT_ADD", "BREAKPOINT_LIST",
+    "BREAKPOINT_CLEAR", "CDL_START", "CDL_STOP", "CDL_SIZE", "CDL_DUMP",
+    "TRACE_START", "TRACE_STOP", "TRACE_LIST",
+    "RESET",
+})
+
+
 def _encode_png_rgba(width: int, height: int, pixels: bytes | bytearray) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
@@ -271,6 +287,24 @@ class Bridge:
             request = command + ("\t" + payload if payload else "") + "\n"
             peer.sendall(("FRAME_ACK\n" + request).encode("ascii"))
             return self._read_response_unlocked()
+
+    def iter_frame_sequence(self, frames: int, bundle: bool, reads: list[dict[str, Any]]):
+        """Stream frame-aligned responses under one bridge request and lock."""
+        specs = ";".join(
+            f"{item['memory_type']},{item['address']},{item['length']}" for item in reads
+        )
+        with self.call_lock:
+            peer = self._connection()
+            peer.settimeout(RPC_TIMEOUT)
+            request = f"FRAME_SEQUENCE\t{frames}\t{int(bundle)}\t{specs}\n"
+            # A held codeBreak services FRAME_SEQUENCE directly. Acknowledging
+            # first would resume past the next frame before it is captured.
+            peer.sendall(request.encode("ascii"))
+            for _ in range(frames + 1):
+                result = self._read_response_unlocked()
+                yield result
+                if isinstance(result, dict) and "sequence_complete" in result:
+                    return
 
     def _call_unlocked(self, command: str, payload: str = "") -> Any:
         peer = self._connection()
@@ -1090,9 +1124,15 @@ class MesenPlugin:
                 raise MesenError("Resume the session before resetting.")
             try:
                 result = self._call_while_running(session, "RESET")
+            except (MesenError, OSError) as exc:
+                self._discard_unresponsive_session(session)
+                raise MesenError("Mesen did not complete the reset; session stopped.") from exc
             finally:
                 self._clear_hold(session)
             session.savestates.clear()
+            _signal_owned(session.proc, signal.SIGSTOP)
+            session.paused = True
+            session.frame_break_waiting = True
             return result
 
     def _call_while_running(self, session: Session, command: str, payload: str = "") -> Any:
@@ -1108,10 +1148,108 @@ class MesenPlugin:
             _signal_owned(session.proc, signal.SIGCONT)
             session.paused = False
         if session.frame_break_waiting:
+            if command in HELD_SETUP_COMMANDS:
+                return session.bridge.call(command, payload)
+            if command == "INPUT":
+                result = session.bridge.call(command, payload)
+                session.frame_break_waiting = False
+                return result
+            if command == "TRACE_FRAMES":
+                result = session.bridge.call(command, payload)
+                session.frame_break_waiting = False
+                return result
             result = session.bridge.call_after_frame_ack(command, payload)
             session.frame_break_waiting = False
             return result
         return session.bridge.call(command, payload)
+
+    def _stream_snes_frames(self, session: Session, frames: int,
+                            capture_raw: bool, capture_bundle: bool,
+                            expected_start: int | None) -> dict[str, Any]:
+        """Complete a bounded step at the endFrame callback, not a late CPU break."""
+        def raw_result(item: dict[str, Any]) -> dict[str, Any]:
+            # FRAME_SEQUENCE wraps the original PPU scalar JSON alongside
+            # per-frame read bytes. Keep frame_advance's existing flat scalar
+            # response and hash contract.
+            response = dict(item)
+            state = response.get("ppu_scalar_state")
+            if isinstance(state, dict) and isinstance(state.get("scalars"), str):
+                original = state["scalars"].encode("utf-8")
+                try:
+                    decoded = json.loads(original)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise FrameBoundaryError("Mesen returned invalid PPU scalar state.") from exc
+                if not isinstance(decoded, dict):
+                    raise FrameBoundaryError("Mesen returned invalid PPU scalar state.")
+                response["ppu_scalar_state"] = decoded
+                response["ppu_scalar_state_sha256"] = hashlib.sha256(original).hexdigest()
+            return response
+
+        if session.paused:
+            _signal_owned(session.proc, signal.SIGCONT)
+            session.paused = False
+        stream = session.bridge.iter_frame_sequence(frames, capture_bundle, [])
+        try:
+            last = None
+            captured = 0
+            observed_start = expected_start
+
+            def stopped_at_breakpoint(summary: dict[str, Any]) -> dict[str, Any]:
+                start = observed_start if observed_start is not None else summary.get("start_frame")
+                frame = summary.get("frame")
+                if (not (summary.get("breakpoint_hit") or summary.get("breakpoint_hits"))
+                        or type(start) is not int or type(frame) is not int
+                        or not start <= frame <= start + frames
+                        or summary.get("frames_captured") != captured):
+                    raise FrameBoundaryError("Mesen did not complete exact end-frame advancement.")
+                response = {
+                    "start_frame": start, "frame": frame,
+                    "frames_advanced": frame - start,
+                    "breakpoint_hit": summary.get("breakpoint_hit"),
+                    "breakpoint_hits": summary.get("breakpoint_hits", []),
+                }
+                if last is not None and last["frame"] == frame and capture_raw:
+                    response.update(raw_result(last))
+                    response["start_frame"] = start
+                    response["frames_advanced"] = frame - start
+                return response
+
+            for index in range(frames):
+                item = next(stream)
+                session.frame_break_waiting = False
+                if isinstance(item, dict) and "sequence_complete" in item:
+                    return stopped_at_breakpoint(item)
+                if not isinstance(item, dict):
+                    raise FrameBoundaryError("Mesen returned an invalid frame-advance response.")
+                if item.get("capture_source") != "end_frame":
+                    raise FrameBoundaryError("Mesen returned a raw frame from the wrong capture boundary.")
+                if capture_bundle and not item.get("end_frame_bundle"):
+                    raise FrameBoundaryError("Mesen omitted the requested atomic end-frame memory bundle.")
+                if observed_start is None:
+                    observed_start = item.get("start_frame")
+                if (type(observed_start) is not int or
+                        item.get("start_frame") != observed_start + index
+                        or item.get("frame") != observed_start + index + 1):
+                    raise FrameBoundaryError("Mesen end-frame capture does not match the requested frame index.")
+                last = item
+                captured += 1
+            if last is None or observed_start is None:
+                raise FrameBoundaryError("Mesen returned an invalid frame-advance response.")
+            summary = next(stream)
+            if isinstance(summary, dict) and (
+                summary.get("breakpoint_hit") or summary.get("breakpoint_hits")
+            ):
+                return stopped_at_breakpoint(summary)
+            if (not isinstance(summary, dict) or summary.get("sequence_complete") is not True
+                    or summary.get("frames_captured") != frames
+                    or summary.get("frame") != observed_start + frames
+                    or summary.get("breakpoint_hit") or summary.get("breakpoint_hits")):
+                raise FrameBoundaryError("Mesen did not complete exact end-frame advancement.")
+            if capture_raw:
+                return {**raw_result(last), "start_frame": observed_start, "frames_advanced": frames}
+            return {"start_frame": observed_start, "frame": last["frame"], "frames_advanced": frames}
+        finally:
+            stream.close()
 
     @staticmethod
     def _clear_hold(session: Session) -> None:
@@ -1374,7 +1512,9 @@ class MesenPlugin:
         temp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             with open(temp, "xb") as handle:
-                handle.write(encoded); handle.flush(); os.fsync(handle.fileno())
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temp, target)
         finally:
             if temp.exists():
@@ -1428,6 +1568,7 @@ class MesenPlugin:
                 raise MesenError(f"Supported {session.console} buttons: {', '.join(allowed)}.")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before sending input.")
+            expected_start = session.bridge.last_frame if session.paused or session.hold_active else None
             payload = f"{frames}\t{','.join(allowed[b] for b in buttons)}"
             if port or subport:
                 payload += f"\t{port}\t{subport}"
@@ -1445,7 +1586,14 @@ class MesenPlugin:
                 or result.get("released") is not True
                 or result.get("frames_held") != frames
             ):
+                self._discard_unresponsive_session(session)
                 raise MesenError("Mesen returned an invalid controller-input completion response.")
+            start_frame = result.get("start_frame")
+            if (type(start_frame) is not int or
+                    (expected_start is not None and start_frame != expected_start) or
+                    result.get("frame") != start_frame + frames):
+                self._discard_unresponsive_session(session)
+                raise MesenError("Mesen controller input did not advance exact consecutive frames; session stopped.")
             _signal_owned(session.proc, signal.SIGSTOP)
             session.paused = True
             session.frame_break_waiting = True
@@ -1487,6 +1635,7 @@ class MesenPlugin:
                 self._require_console(session, "capture_bundle", "Snes")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before advancing frames.")
+            expected_start = session.bridge.last_frame if session.paused or session.hold_active else None
             try:
                 if not capture_raw:
                     command = "FRAME_ADVANCE"
@@ -1503,9 +1652,20 @@ class MesenPlugin:
                     # then start an ordinary exact frame step.
                     self._resume_and_call(session, "RESET")
                     session.savestates.clear()
-                result = self._resume_and_call(session, command, str(frames))
+                    expected_start = session.bridge.last_frame
+                    session.frame_break_waiting = True
+                if (session.console == "Snes" and
+                        (not capture_raw or capture_mode == "end_frame")):
+                    result = self._stream_snes_frames(
+                        session, frames, capture_raw, capture_bundle, expected_start
+                    )
+                else:
+                    result = self._resume_and_call(session, command, str(frames))
                 self._clear_hold(session)
-            except (MesenError, OSError) as exc:
+            except FrameBoundaryError:
+                self._discard_unresponsive_session(session)
+                raise
+            except (MesenError, OSError, StopIteration) as exc:
                 # A missing codeBreak response can leave Mesen debugger-paused
                 # with no Lua callback available to service another RPC.
                 # Terminate only this plugin-owned child instead of retaining
@@ -1522,7 +1682,7 @@ class MesenPlugin:
             if result.get("frames_advanced") != frames and not hit:
                 self._discard_unresponsive_session(session)
                 raise MesenError("Mesen did not advance the requested number of frames.")
-            if capture_raw and result.get("capture_source") != capture_mode:
+            if capture_raw and not hit and result.get("capture_source") != capture_mode:
                 self._discard_unresponsive_session(session)
                 raise MesenError(
                     "Mesen returned a raw frame from the wrong capture boundary; "
@@ -1538,6 +1698,13 @@ class MesenPlugin:
             if capture_bundle and not hit and not result.get("end_frame_bundle"):
                 self._discard_unresponsive_session(session)
                 raise MesenError("Mesen omitted the requested atomic end-frame memory bundle.")
+            if not hit and (
+                (expected_start is not None and result.get("start_frame") != expected_start)
+                or type(result.get("start_frame")) is not int
+                or result.get("frame") != result["start_frame"] + frames
+            ):
+                self._discard_unresponsive_session(session)
+                raise MesenError("Mesen did not advance exact consecutive frames; session stopped.")
             # codeBreak pauses Mesen internally and the Lua callback waits for
             # this acknowledgement. Stop the owned process before returning so
             # callers observe a stable frame until the next control operation.
@@ -1565,6 +1732,7 @@ class MesenPlugin:
             self._require_console(session, "trace_frames", "Snes")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before tracing frames.")
+            expected_start = session.bridge.last_frame if session.paused or session.hold_active else None
             try:
                 result = self._resume_and_call(
                     session, "TRACE_FRAMES", f"{frames}\t{x_address}\t{y_address}\t{sprite_slot}"
@@ -1574,8 +1742,11 @@ class MesenPlugin:
                 self._discard_unresponsive_session(session)
                 raise MesenError("Mesen failed to finish the per-frame trace; session stopped.") from exc
             samples = result.get("samples") if isinstance(result, dict) else None
-            if (result.get("frames_advanced") != frames or
-                    result.get("frame") != result.get("start_frame", -1) + frames or
+            start_frame = result.get("start_frame") if isinstance(result, dict) else None
+            if (type(start_frame) is not int or
+                    result.get("frames_advanced") != frames or
+                    (expected_start is not None and start_frame != expected_start) or
+                    result.get("frame") != start_frame + frames or
                     not isinstance(samples, list) or len(samples) != frames or
                     any(not isinstance(row, dict) or
                         row.get("frame") != result["start_frame"] + index + 1
@@ -1596,13 +1767,19 @@ class MesenPlugin:
             if len(session.savestates) >= MAX_SAVESTATES:
                 raise MesenError(f"At most {MAX_SAVESTATES} save states may be retained per session.")
             state_id = f"s{session.next_savestate_id}"
-            result = self._resume_and_call(session, "SAVESTATE_CREATE", state_id)
+            try:
+                result = self._resume_and_call(session, "SAVESTATE_CREATE", state_id)
+            except (MesenError, OSError) as exc:
+                self._discard_unresponsive_session(session)
+                raise MesenError("Mesen did not complete save-state creation; session stopped.") from exc
             if not isinstance(result, dict) or result.get("savestate_id") != state_id:
+                self._discard_unresponsive_session(session)
                 raise MesenError("Mesen returned an invalid save-state response.")
             session.savestates.add(state_id)
             session.next_savestate_id += 1
             _signal_owned(session.proc, signal.SIGSTOP)
             session.paused = True
+            session.frame_break_waiting = True
             return result
 
     def savestate_restore(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1615,11 +1792,17 @@ class MesenPlugin:
                 raise MesenError(f"Unknown save-state id: {state_id}")
             if session.paused and session.user_paused:
                 raise MesenError("Resume the session before restoring a save state.")
-            result = self._resume_and_call(session, "SAVESTATE_RESTORE", state_id)
+            try:
+                result = self._resume_and_call(session, "SAVESTATE_RESTORE", state_id)
+            except (MesenError, OSError) as exc:
+                self._discard_unresponsive_session(session)
+                raise MesenError("Mesen did not complete save-state restore; session stopped.") from exc
             if not isinstance(result, dict):
+                self._discard_unresponsive_session(session)
                 raise MesenError("Mesen returned an invalid save-state restore response.")
             _signal_owned(session.proc, signal.SIGSTOP)
             session.paused = True
+            session.frame_break_waiting = True
             return result
 
     @staticmethod
@@ -1855,6 +2038,7 @@ class MesenPlugin:
             normalized_reads.append({"memory_type": mt, "address": addr, "length": length, "label": label})
 
         with self._locked_session(args) as session:
+            self._require_console(session, "frame sequence capture", "Snes")
             if capture_raw:
                 self._require_console(session, "raw frame capture", "Snes")
             if capture_bundle:
@@ -1880,36 +2064,47 @@ class MesenPlugin:
                 "memory_reads": normalized_reads,
                 "frames": [],
             }
-            expected_start = session.bridge.last_frame
+            expected_start = session.bridge.last_frame if session.paused or session.hold_active else None
+            stream = None
             try:
+                if session.paused:
+                    _signal_owned(session.proc, signal.SIGCONT)
+                    session.paused = False
+                stream = session.bridge.iter_frame_sequence(
+                    frames, capture_bundle, normalized_reads
+                )
+                summary = None
                 for index in range(frames):
-                    if capture_raw:
-                        command = "FRAME_ADVANCE_END_FRAME_BUNDLE" if capture_bundle else "FRAME_ADVANCE_END_FRAME"
-                    else:
-                        command = "FRAME_ADVANCE"
-                    result = self._resume_and_call(session, command, "1")
+                    result = next(stream)
+                    session.frame_break_waiting = False
                     self._clear_hold(session)
                     if not isinstance(result, dict):
                         raise MesenError("Mesen returned an invalid frame-advance response.")
+                    if "sequence_complete" in result:
+                        if not (result.get("breakpoint_hit") or result.get("breakpoint_hits")):
+                            raise MesenError("Mesen ended the frame sequence before all captures arrived.")
+                        summary = result
+                        manifest["stopped_early"] = True
+                        manifest["stop_reason"] = "breakpoint"
+                        manifest["breakpoint_hit"] = result.get("breakpoint_hit")
+                        break
                     hit = bool(result.get("breakpoint_hit") or result.get("breakpoint_hits"))
                     if result.get("frames_advanced") != 1 and not hit:
                         raise MesenError("Mesen did not advance the requested number of frames.")
                     if capture_raw and result.get("capture_source") != "end_frame":
                         raise MesenError("Mesen returned a raw frame from the wrong capture boundary.")
-                    if result.get("start_frame") is None or result.get("frame") is None:
+                    start_frame = result.get("start_frame")
+                    end_frame = result.get("frame")
+                    if start_frame is None or end_frame is None:
                         raise MesenError("Mesen returned missing frame metadata.")
-                    if expected_start is not None and result.get("start_frame") != expected_start:
+                    if expected_start is not None and start_frame != expected_start:
                         raise MesenError(
-                            f"Non-consecutive frame sequence at index {index}: expected start_frame {expected_start}, got {result.get('start_frame')}"
+                            f"Non-consecutive frame sequence at index {index}: expected start_frame {expected_start}, got {start_frame}"
                         )
-                    if not hit and result.get("frame") != result.get("start_frame") + 1:
+                    if not hit and end_frame != start_frame + 1:
                         raise MesenError(
-                            f"Non-consecutive frame sequence at index {index}: frame {result.get('frame')} != start_frame+1"
+                            f"Non-consecutive frame sequence at index {index}: frame {end_frame} != start_frame+1"
                         )
-                    _signal_owned(session.proc, signal.SIGSTOP)
-                    session.paused = True
-                    session.frame_break_waiting = True
-
                     record: dict[str, Any] = {
                         "index": index,
                         "start_frame": result.get("start_frame"),
@@ -1946,7 +2141,7 @@ class MesenPlugin:
                         for key, value in result["end_frame_bundle"].items():
                             if not isinstance(value, dict):
                                 continue
-                            b64 = value.get("base64")
+                            b64 = value.get("data_base64", value.get("base64"))
                             if isinstance(b64, str):
                                 blob = base64.b64decode(b64, validate=True)
                                 bpath = out_dir / f"frame_{index:04d}_{key}.bin"
@@ -1964,41 +2159,21 @@ class MesenPlugin:
                         record["bundle"] = bundle_meta
                     # optional ppu scalars
                     if include_ppu_scalars and session.console == "Snes":
-                        try:
-                            console_state = self._call_while_running(session, "CONSOLE_STATE")
-                            if isinstance(console_state, dict):
-                                ppu = console_state.get("ppu")
-                                if isinstance(ppu, dict):
-                                    scalars = {}
-                                    for k, v in ppu.items():
-                                        if isinstance(v, (int, float, bool, str)) or v is None:
-                                            scalars[k] = v
-                                    # keep bounded
-                                    for key in ["frameCount", "scanline", "cycle", "hClock", "vCounter"]:
-                                        if key in scalars:
-                                            pass
-                                    record["ppu_frameCount"] = ppu.get("frameCount")
-                                    record["ppu_scanline"] = ppu.get("scanline")
-                                    record["ppu_cycle"] = ppu.get("cycle")
-                        except Exception:
-                            record["ppu_error"] = "console_state_unavailable"
+                        state = result.get("ppu_scalar_state", {})
+                        scalars = json.loads(state.get("scalars", "{}"))
+                        record["ppu_frameCount"] = scalars.get("ppu.frameCount")
+                        record["ppu_scanline"] = scalars.get("ppu.scanline")
+                        record["ppu_cycle"] = scalars.get("ppu.cycle")
                     # memory reads
                     if normalized_reads:
                         reads_out = []
-                        for spec in normalized_reads:
-                            mr = self._call_while_running(
-                                session, "MEMORY_READ",
-                                f"{spec['memory_type']}\t{spec['address']}\t{spec['length']}",
-                            )
-                            if not isinstance(mr, dict):
-                                raise MesenError("Mesen returned an invalid memory read during frame sequence.")
-                            data = None
-                            if isinstance(mr.get("data"), str):
-                                data = base64.b64decode(mr["data"], validate=True)
-                            elif isinstance(mr.get("bytes"), list):
-                                data = bytes(int(b) & 0xFF for b in mr["bytes"])
-                            if data is None:
-                                raise MesenError("Mesen returned an invalid memory read during frame sequence.")
+                        hex_reads = result.get("ppu_scalar_state", {}).get("reads", [])
+                        if not isinstance(hex_reads, list) or len(hex_reads) != len(normalized_reads):
+                            raise MesenError("Mesen omitted frame-aligned memory reads.")
+                        for spec, hex_value in zip(normalized_reads, hex_reads, strict=True):
+                            data = bytes.fromhex(hex_value)
+                            if len(data) != spec["length"]:
+                                raise MesenError("Mesen returned an invalid frame-aligned memory read.")
                             entry = {
                                 "label": spec.get("label"),
                                 "memory_type": spec["memory_type"],
@@ -2021,14 +2196,27 @@ class MesenPlugin:
                         manifest["stopped_early"] = True
                         manifest["stop_reason"] = "breakpoint"
                         break
-            except (MesenError, OSError) as exc:
+                if summary is None:
+                    summary = next(stream)
+                if (not isinstance(summary, dict)
+                        or summary.get("frames_captured") != len(manifest["frames"])
+                        or (not manifest.get("stopped_early")
+                            and (summary.get("sequence_complete") is not True
+                                 or summary.get("frame") != expected_start))):
+                    raise MesenError("Mesen did not complete a consecutive end-frame sequence.")
+                _signal_owned(session.proc, signal.SIGSTOP)
+                session.paused = True
+                session.frame_break_waiting = True
+            except (MesenError, OSError, StopIteration, ValueError, TypeError) as exc:
                 manifest["error"] = str(exc)
                 # persist manifest before re-raising
                 manifest_path = out_dir / "manifest.json"
                 manifest_path.write_text(json.dumps(manifest, indent=2))
-                if isinstance(exc, MesenError) and "unresponsive" in str(exc).lower():
-                    raise
+                self._discard_unresponsive_session(session)
                 raise
+            finally:
+                if stream is not None:
+                    stream.close()
 
             manifest["complete"] = not manifest.get("stopped_early") and len(manifest["frames"]) == frames
             manifest_path = out_dir / "manifest.json"

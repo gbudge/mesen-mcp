@@ -82,11 +82,13 @@ exposed, deterministic NES mapper/CPU-PPU alignment where exposed, and an
 attached port-1 controller. Compare observed frame number, CPU state, and
 hashes rather than host timing or private Mesen settings.
 
-After frame stepping, input, and tracing, Mesen is held at a stable code-break
-boundary until the next control request acknowledges it. Save-state operations
-are held after an exec callback and use a `SIGSTOP` on the owned child until the
-operation completes. A failed step is treated as unsafe: only the unresponsive
-owned session is stopped, so later calls do not hang on a stale bridge.
+After ordinary SNES frame stepping, input, and frame tracing, Mesen is held
+inside an exact `endFrame` callback until the next control request. This avoids
+`codeBreak` arriving a frame late while the CPU is waiting for an interrupt.
+Instruction tracing and explicit `capture_mode="code_break"` still use a
+code-break boundary. Save-state operations are held after an exec callback and
+use a `SIGSTOP` on the owned child until completion. A failed or unverifiable
+step stops only the unsafe owned session.
 
 Save-state restore is not a universal pixel-repeatability guarantee. Equal
 captured memory does not prove equal ARGB output, and fresh starts can differ in
@@ -96,7 +98,7 @@ work RAM even when pixels match. Fail such replays rather than equating the two.
 
 `raw_screen` returns Mesen's console-output ARGB8888 buffer with width, height,
 reported frame, and SHA-256. It is rendered output, **not** native SNES PPU
-palette/index state, and a separate step followed by capture can advance to a
+palette/index state; a separate read from a running session may observe a
 different frame. For frame-aligned evidence use
 `frame_advance(capture_raw=true, capture_mode="end_frame")`. The server fails
 closed if the capture boundary or `start_frame + frames == frame` check fails;
@@ -114,6 +116,17 @@ and captures ARGB, PC, the sampled 4 KiB of work RAM, full WRAM (131072 bytes),
 VRAM (65536), CGRAM (512), and OAM (544) in the same end-frame callback. Earlier
 builds paired end-frame ARGB with a later RAM sample; those hashes were not an
 atomic state record.
+
+For a real-emulator regression using an original, generated WAI/NMI SNES ROM,
+run on headless Linux:
+
+```sh
+MESEN_BIN=/absolute/path/to/Mesen xvfb-run -a python3 scripts/frame_boundary_smoke.py
+```
+
+It checks a 45+1 advance,
+60-frame atomic capture, repeated single frames, held setup calls, input,
+tracing, reset, and breakpoint interruption without shipping a ROM.
 
 `memory_dump` returns up to 1 MiB of a named region as base64 with SHA-256
 metadata; repeat with adjusted addresses for larger regions. `graphics_extract`

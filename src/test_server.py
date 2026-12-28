@@ -71,6 +71,22 @@ class FakeBridge:
         self.calls.append(("SEND", "FRAME_ACK"))
         return self.call(command, payload)
 
+    def iter_frame_sequence(self, frames, bundle, reads):
+        self.calls.append(("FRAME_SEQUENCE", f"{frames}\t{int(bundle)}"))
+        for _ in range(frames):
+            command = "FRAME_ADVANCE_END_FRAME_BUNDLE" if bundle else "FRAME_ADVANCE_END_FRAME"
+            result = self.call(command, "1")
+            self.calls.pop()  # Simulate the streamed response without another wire request.
+            result["ppu_scalar_state"] = {
+                "scalars": json.dumps({"ppu.frameCount": result["frame"] - 1}),
+                "reads": ["00" * item["length"] for item in reads],
+            }
+            yield result
+        yield {
+            "sequence_complete": True, "frames_captured": frames,
+            "frame": self.last_frame,
+        }
+
     def call(self, command, payload=""):
         self.calls.append((command, payload))
         if command == "INPUT":
@@ -379,7 +395,7 @@ class PluginTests(unittest.TestCase):
         status = self.plugin.status()
         self.assertFalse(status["held"])
         self.assertEqual(status["state"], "paused")
-        self.assertIn(("FRAME_ADVANCE", "2"), FakeBridge.instances[0].calls)
+        self.assertIn(("FRAME_SEQUENCE", "2\t0"), FakeBridge.instances[0].calls)
 
     def test_private_profile_pins_unfiltered_video(self):
         state_dir = self.root / "state"
@@ -441,7 +457,7 @@ class PluginTests(unittest.TestCase):
             )
             self.assertEqual(
                 FakeBridge.instances[0].calls[-2:],
-                [("SEND", "FRAME_ACK"), ("FRAME_ADVANCE", "2")],
+                [("FRAME_SEQUENCE", "3\t0"), ("FRAME_SEQUENCE", "2\t0")],
             )
         with self.assertRaisesRegex(MesenError, "frames"):
             self.plugin.frame_advance({"frames": 0})
@@ -458,7 +474,7 @@ class PluginTests(unittest.TestCase):
             )
         self.assertTrue(restored["restored"])
         self.assertEqual(
-            [call[0] for call in FakeBridge.instances[0].calls].count("FRAME_ADVANCE"),
+            [call[0] for call in FakeBridge.instances[0].calls].count("FRAME_SEQUENCE"),
             1,
         )
 
@@ -611,8 +627,13 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result["frame"], result["start_frame"] + 3)
         self.assertEqual(result["format"], "ARGB8888")
         self.assertEqual(result["cpu_pc"], 0x8000)
+        self.assertEqual(result["ppu_scalar_state"]["ppu.frameCount"], result["frame"] - 1)
         self.assertEqual(
-            FakeBridge.instances[0].calls[-1], ("FRAME_ADVANCE_END_FRAME", "3")
+            result["ppu_scalar_state_sha256"],
+            hashlib.sha256(json.dumps(result["ppu_scalar_state"]).encode()).hexdigest(),
+        )
+        self.assertEqual(
+            FakeBridge.instances[0].calls[-1], ("FRAME_SEQUENCE", "3\t0")
         )
 
     def test_frame_advance_requests_atomic_end_frame_memory_bundle(self):
@@ -623,7 +644,7 @@ class PluginTests(unittest.TestCase):
             )
         self.assertIn("workram", result["end_frame_bundle"])
         self.assertEqual(FakeBridge.instances[0].calls[-1],
-                         ("FRAME_ADVANCE_END_FRAME_BUNDLE", "3"))
+                         ("FRAME_SEQUENCE", "3\t1"))
         with self.assertRaisesRegex(MesenError, "requires an end-frame"):
             self.plugin.frame_advance({"frames": 3, "capture_bundle": True})
 
@@ -705,6 +726,8 @@ class PluginTests(unittest.TestCase):
             created = self.plugin.savestate_create({})
             result = self.plugin.reset()
         self.assertTrue(result["reset"])
+        self.assertTrue(self.plugin.session.paused)
+        self.assertTrue(self.plugin.session.frame_break_waiting)
         with self.assertRaisesRegex(MesenError, "Unknown save-state"):
             self.plugin.savestate_restore({"savestate_id": created["savestate_id"]})
 
@@ -955,7 +978,9 @@ class PluginTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(MesenError, expected):
                     invoke()
-        bridge.call = original
+        self.assertIsNone(self.plugin.session)
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[-1]
         with patch("server._signal_owned"):
             self.plugin.savestate_create({})
         bridge.call = lambda cmd, payload="": "invalid"
@@ -965,17 +990,16 @@ class PluginTests(unittest.TestCase):
     def test_frame_and_input_invalid_results_discard_or_reject(self):
         for result, expected in (
             ("invalid", "invalid frame-advance"),
-            ({"frames_advanced": 2}, "requested number"),
+            ({"frames_advanced": 2}, "wrong capture boundary"),
             ({"frames_advanced": 1, "capture_source": "end_frame",
               "start_frame": 0, "frame": 1}, "atomic end-frame"),
         ):
             with self.subTest(result=result):
                 self.plugin.start({"rom_path": str(self.rom)})
                 bridge = self.plugin.session.bridge
-                original = bridge.call
-                bridge.call = lambda cmd, payload="", value=result, fallback=original: (
-                    value if cmd.startswith("FRAME_ADVANCE") else fallback(cmd, payload)
-                )
+                def invalid_stream(_frames, _bundle, _reads, value=result):
+                    yield value
+                bridge.iter_frame_sequence = invalid_stream
                 args = {"frames": 1}
                 if isinstance(result, dict) and "capture_source" in result:
                     args.update({"capture_raw": True, "capture_bundle": True})
@@ -1260,19 +1284,19 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.breakpoint_clear({"breakpoint_id": "b1"})["removed"], 1)
         self.plugin.breakpoint_add({"memory_type": "snesPrgRom", "address": 0x8000})
         bridge = self.plugin.session.bridge
-        original = bridge.call
+        original = bridge.iter_frame_sequence
         hit = {"breakpoint_id": "b2", "address": 0x8000, "access": "exec"}
 
-        def breakpoint_call(command, payload=""):
-            result = original(command, payload)
-            if command == "FRAME_ADVANCE":
-                result.update({
-                    "frames_advanced": 1, "frame": result["start_frame"] + 1,
-                    "breakpoint_hit": hit, "breakpoint_hits": [hit],
-                })
-            return result
+        def breakpoint_stream(frames, bundle, reads):
+            first = next(original(frames, bundle, reads))
+            yield first
+            yield {
+                "sequence_complete": False, "frames_captured": 1,
+                "frame": first["frame"], "breakpoint_hit": hit,
+                "breakpoint_hits": [hit],
+            }
 
-        bridge.call = breakpoint_call
+        bridge.iter_frame_sequence = breakpoint_stream
         with patch("server._signal_owned"):
             result = self.plugin.frame_advance({"frames": 3})
         self.assertTrue(result["breakpoint_stopped"])
@@ -1426,7 +1450,7 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["reset"])
         self.assertEqual(
             FakeBridge.instances[0].calls[-2:],
-            [("RESET", ""), ("FRAME_ADVANCE", "2")],
+            [("RESET", ""), ("FRAME_SEQUENCE", "2\t0")],
         )
         with self.assertRaisesRegex(MesenError, "Unknown save-state"):
             self.plugin.savestate_restore({"savestate_id": "s1"})
@@ -1460,7 +1484,8 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(len(rec["memory_reads"]), 1)
             self.assertEqual(rec["memory_reads"][0]["label"], "wram")
         cmds = [c for c in FakeBridge.instances[0].calls if c[0].startswith("FRAME_ADVANCE")]
-        self.assertEqual(cmds, [("FRAME_ADVANCE_END_FRAME_BUNDLE", "1")] * 3)
+        self.assertEqual(cmds, [])
+        self.assertIn(("FRAME_SEQUENCE", "3\t1"), FakeBridge.instances[0].calls)
 
     def test_frame_sequence_capture_fails_closed_on_frame_gap(self):
         self.plugin.start({"rom_path": str(self.rom)})
@@ -1479,9 +1504,161 @@ class PluginTests(unittest.TestCase):
         bridge.call = gappy
         with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "Non-consecutive frame sequence"):
             self.plugin.frame_sequence_capture({"frames": 3, "capture_raw": True, "output_name": "gap"})
-        manifest = json.loads((Path(self.plugin.session.state_dir) / "frame-sequences" / "gap" / "manifest.json").read_text())
+        self.assertIsNone(self.plugin.session)
+        manifest = json.loads((self.plugin.state_dir / "frame-sequences" / "gap" / "manifest.json").read_text())
         self.assertIn("error", manifest)
         self.assertEqual(len(manifest["frames"]), 1)
+
+    def test_frame_sequence_failure_on_first_frame_stops_owned_session(self):
+        self.plugin.start({"rom_path": str(self.rom), "hold": True})
+        bridge = FakeBridge.instances[0]
+        original = bridge.call
+
+        def shifted(command, payload=""):
+            if command == "FRAME_ADVANCE_END_FRAME":
+                bridge.last_frame += 1
+            return original(command, payload)
+
+        bridge.call = shifted
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "Non-consecutive"):
+            self.plugin.frame_sequence_capture({"frames": 2, "capture_raw": True, "output_name": "first-gap"})
+        self.assertIsNone(self.plugin.session)
+        manifest = json.loads((self.plugin.state_dir / "frame-sequences" / "first-gap" / "manifest.json").read_text())
+        self.assertEqual(manifest["frames"], [])
+        self.assertIn("error", manifest)
+
+    def test_plain_frame_advance_rejects_reported_two_frame_jump(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        original = bridge.call
+
+        def shifted(command, payload=""):
+            result = original(command, payload)
+            if command == "FRAME_ADVANCE_END_FRAME":
+                result["frame"] += 1
+            return result
+
+        bridge.call = shifted
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "requested frame index"):
+            self.plugin.frame_advance({"frames": 1})
+        self.assertIsNone(self.plugin.session)
+
+    def test_input_set_at_held_boundary_does_not_acknowledge_frame(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with patch("server._signal_owned"):
+            self.plugin.frame_advance({"frames": 1})
+            self.plugin.input_set({"buttons": {"Start": True}})
+        self.assertTrue(self.plugin.session.frame_break_waiting)
+        self.assertEqual(FakeBridge.instances[0].calls[-1][0], "INPUT_SET")
+
+    def test_mixed_45_plus_one_steps_and_setup_keep_exact_boundary(self):
+        self.plugin.start({"rom_path": str(self.rom), "hold": True})
+        with patch("server._signal_owned"):
+            bulk = self.plugin.frame_advance({"frames": 45})
+            one = self.plugin.frame_advance({
+                "frames": 1, "capture_raw": True, "capture_bundle": True,
+            })
+            self.plugin.runtime_info()
+            self.plugin.raw_screen()
+            self.plugin.breakpoint_list()
+            self.plugin.cdl_get({
+                "memory_type": "snesPrgRom", "offset": 0, "length": 8,
+            })
+            trace = self.plugin.trace_frames({
+                "frames": 2, "x_address": 0, "y_address": 1, "sprite_slot": 0,
+            })
+            after = self.plugin.frame_sequence_capture({
+                "frames": 2, "capture_raw": True, "output_name": "mixed-boundary",
+            })
+        self.assertEqual(bulk["frame"], one["start_frame"])
+        self.assertEqual(one["frame"], trace["start_frame"])
+        self.assertEqual(trace["frame"] + 1, after["first_frame"])
+        self.assertTrue(self.plugin.session.paused)
+        self.assertNotIn(("SEND", "FRAME_ACK"), FakeBridge.instances[0].calls)
+
+    def test_running_session_uses_first_observed_frame_not_stale_cache(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        original = bridge.iter_frame_sequence
+
+        def advanced_while_running(frames, bundle, reads):
+            bridge.last_frame += 5
+            yield from original(frames, bundle, reads)
+
+        bridge.iter_frame_sequence = advanced_while_running
+        with patch("server._signal_owned"):
+            first = self.plugin.frame_advance({"frames": 1})
+        self.assertEqual((first["start_frame"], first["frame"]), (22, 23))
+        self.assertTrue(self.plugin.session.paused)
+        bridge.iter_frame_sequence = original
+        with patch("server._signal_owned"):
+            next_frame = self.plugin.frame_sequence_capture({
+                "frames": 2, "capture_raw": True, "output_name": "running-to-held",
+            })
+        self.assertEqual(next_frame["frame_indexes"], [24, 25])
+
+    def test_bounded_input_after_capture_starts_at_held_frame(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        with patch("server._signal_owned"):
+            first = self.plugin.frame_sequence_capture({
+                "frames": 2, "capture_raw": True, "output_name": "before-input",
+            })
+            held = self.plugin.input({"buttons": ["Start"], "duration_frames": 3})
+            second = self.plugin.frame_sequence_capture({
+                "frames": 2, "capture_raw": True, "output_name": "after-input",
+            })
+        self.assertEqual(held["start_frame"], first["last_frame"])
+        self.assertEqual(held["frame"], first["last_frame"] + 3)
+        self.assertEqual(second["first_frame"], held["frame"] + 1)
+        self.assertTrue(self.plugin.session.paused)
+
+    def test_sequence_breakpoint_returns_partial_manifest_and_held_session(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        original = bridge.iter_frame_sequence
+        hit = {"breakpoint_id": "b1", "frame": 18}
+
+        def breakpoint_stream(frames, bundle, reads):
+            first = next(original(frames, bundle, reads))
+            yield first
+            yield {
+                "sequence_complete": False, "frames_captured": 1,
+                "frame": first["frame"], "breakpoint_hit": hit,
+                "breakpoint_hits": [hit],
+            }
+
+        bridge.iter_frame_sequence = breakpoint_stream
+        with patch("server._signal_owned"):
+            result = self.plugin.frame_sequence_capture({
+                "frames": 3, "capture_raw": True, "output_name": "breakpoint-seq",
+            })
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["stopped_early"])
+        self.assertEqual(result["frame_indexes"], [18])
+        self.assertTrue(self.plugin.session.paused)
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        self.assertEqual(manifest["stop_reason"], "breakpoint")
+        self.assertEqual(manifest["breakpoint_hit"], hit)
+
+    def test_frame_sequence_rejects_late_break_even_with_all_artifacts(self):
+        self.plugin.start({"rom_path": str(self.rom)})
+        bridge = FakeBridge.instances[0]
+        original = bridge.iter_frame_sequence
+
+        def late_break(frames, bundle, reads):
+            yield from list(original(frames, bundle, reads))[:-1]
+            yield {"sequence_complete": False, "frames_captured": frames,
+                   "frame": bridge.last_frame + 1}
+
+        bridge.iter_frame_sequence = late_break
+        with patch("server._signal_owned"), self.assertRaisesRegex(MesenError, "did not complete"):
+            self.plugin.frame_sequence_capture({
+                "frames": 2, "capture_raw": True, "output_name": "late-break",
+            })
+        self.assertIsNone(self.plugin.session)
+        manifest = json.loads((self.plugin.state_dir / "frame-sequences" / "late-break" / "manifest.json").read_text())
+        self.assertEqual(len(manifest["frames"]), 2)
+        self.assertIn("error", manifest)
 
     def test_watch_drain_exports_and_clears_buffer(self):
         self.plugin.start({"rom_path": str(self.rom)})
